@@ -125,6 +125,37 @@ describe('expense description suggestions', () => {
     expect(response.body).toEqual(['super market', 'Pharmacy market run']);
   });
 
+  it('is not crowded out by the many rows of one installment plan', async () => {
+    await createExpense('Bakery', '2099-01-01', householdId, userId, categoryId);
+    await prisma.expense.createMany({
+      data: Array.from({ length: 18 }, (_, index) => ({
+        month: `${2100 + Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, '0')}`,
+        date: new Date('2099-01-06T00:00:00.000Z'),
+        description: 'Bakery oven',
+        householdId,
+        categoryId,
+        amountOriginal: 100,
+        amountArs: 100,
+        paidByUserId: userId,
+        isInstallment: true,
+        installmentSeriesId: `oven-${householdId}`,
+        installmentNumber: index + 1,
+        installmentTotal: 18,
+        installmentAmount: 100,
+        installmentSource: 'scheduled',
+        createdFromSeries: index > 0,
+      })),
+    });
+
+    const response = await request(app)
+      .get('/api/expense-description-suggestions')
+      .set('x-fairsplit-session', sessionToken)
+      .query({ q: 'bakery', limit: 2 });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual(['Bakery oven', 'Bakery']);
+  });
+
   it('honors the requested limit', async () => {
     const response = await request(app)
       .get('/api/expense-description-suggestions')

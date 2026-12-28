@@ -17,6 +17,7 @@ import { formatMoney } from '../../lib/currency';
 import { localeTags, type Translation } from '../../lib/i18n';
 import {
   Category,
+  type Expense,
   ExchangeRate,
   getExpenseDescriptionSuggestions,
   type AppLocale,
@@ -36,6 +37,7 @@ import {
   resolveInstallmentTotalAmountOnEnable,
   shiftDateInputValue,
   supportedCurrencyCodes,
+  toSupportedCurrencyCode,
   type SupportedCurrencyCode,
 } from './expense-form';
 import { AmountCalculator } from './AmountCalculator';
@@ -217,7 +219,11 @@ function ExpenseDescriptionField({
  * modal, the desktop one is gated on that modal being closed — so the effects
  * below never run twice against the same form.
  */
-function useComposerState(form: UseFormReturn<ExpenseForm>, exchangeRates: ExchangeRate[]) {
+function useComposerState(
+  form: UseFormReturn<ExpenseForm>,
+  exchangeRates: ExchangeRate[],
+  editingExpense: Expense | null,
+) {
   const installmentEnabled = useWatch({ control: form.control, name: 'installmentEnabled' });
   const installmentCount = useWatch({ control: form.control, name: 'installmentCount' });
   const installmentEntryMode = useWatch({ control: form.control, name: 'installmentEntryMode' });
@@ -306,6 +312,15 @@ function useComposerState(form: UseFormReturn<ExpenseForm>, exchangeRates: Excha
       return;
     }
 
+    if (
+      editingExpense &&
+      currencyCode === toSupportedCurrencyCode(editingExpense.currencyCode)
+    ) {
+      // The expense keeps the rate it was recorded with, whatever this month's is now.
+      form.setValue('fxRate', Number(editingExpense.fxRateUsed), { shouldDirty: true });
+      return;
+    }
+
     if (monthlyRateForCurrency) {
       form.setValue('fxRate', Number(monthlyRateForCurrency), { shouldDirty: true });
       return;
@@ -318,7 +333,7 @@ function useComposerState(form: UseFormReturn<ExpenseForm>, exchangeRates: Excha
     ) {
       form.setValue('fxRate', undefined, { shouldDirty: true });
     }
-  }, [form, monthlyRateForCurrency, currencyCode]);
+  }, [form, monthlyRateForCurrency, currencyCode, editingExpense]);
 
   return {
     installmentEnabled,
@@ -340,7 +355,7 @@ interface ComposerFieldsProps {
   categories: Category[];
   users: User[];
   exchangeRates: ExchangeRate[];
-  editingExpenseId: string | null;
+  editingExpense: Expense | null;
   onCancel: () => void;
   showCancel?: boolean;
   submitState: ExpenseComposerSubmitState;
@@ -569,7 +584,7 @@ export function ExpenseComposerFields({
   categories,
   users,
   exchangeRates,
-  editingExpenseId,
+  editingExpense,
   onCancel,
   showCancel = true,
   submitState,
@@ -583,7 +598,14 @@ export function ExpenseComposerFields({
     nextMonthExpense,
     projectedArsAmount,
     installmentPreview,
-  } = useComposerState(form, exchangeRates);
+  } = useComposerState(form, exchangeRates, editingExpense);
+  const editingExpenseId = editingExpense?.id ?? null;
+  // What an expense is cannot be changed afterwards, except for splitting a one-time
+  // expense into installments.
+  const recurringLocked = editingExpense !== null;
+  const installmentsLocked =
+    editingExpense !== null &&
+    (editingExpense.fixed.enabled || editingExpense.installment !== null);
   const [showDetails, setShowDetails] = useState(Boolean(editingExpenseId));
 
   useEffect(() => {
@@ -606,8 +628,11 @@ export function ExpenseComposerFields({
     <fieldset className="min-w-0 space-y-4" disabled={submitState !== 'idle'}>
       <ExpenseDateField copy={copy.form} form={form} locale={locale} />
 
+      {/* Keyed apart: one instance switching between the two names loses the amount
+          carried over when installments are turned on. */}
       {installmentEnabled && installmentEntryMode === 'total' ? (
         <ControlledAmountField
+          key="totalAmount"
           copy={copy}
           form={form}
           inputClassName={`${moneyInputClass} min-h-11 rounded-xl`}
@@ -617,6 +642,7 @@ export function ExpenseComposerFields({
         />
       ) : (
         <ControlledAmountField
+          key="amount"
           copy={copy}
           form={form}
           inputClassName={`${moneyInputClass} min-h-11 rounded-xl`}
@@ -646,16 +672,22 @@ export function ExpenseComposerFields({
       </label>
       <label className="block text-sm">
         <span className="mb-1 block text-xs font-medium text-slate-600">{copy.form.category}</span>
-        <select
-          className="min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
-          {...form.register('categoryId')}
-        >
-          {categories.map((category) => (
-            <option key={category.id} value={category.id}>
-              {category.name}
-            </option>
-          ))}
-        </select>
+        <Controller
+          control={form.control}
+          name="categoryId"
+          render={({ field }) => (
+            <select
+              className="min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+              {...field}
+            >
+              {categories.map((category) => (
+                <option key={category.id} value={category.id}>
+                  {category.name}
+                </option>
+              ))}
+            </select>
+          )}
+        />
       </label>
 
       <button
@@ -682,12 +714,19 @@ export function ExpenseComposerFields({
 
       {showDetails ? (
         <div className="space-y-4" id="desktop-expense-details">
-          <label className="flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition hover:border-slate-200 hover:bg-slate-50">
+          <label
+            className={`flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition ${
+              recurringLocked
+                ? 'cursor-not-allowed opacity-60'
+                : 'hover:border-slate-200 hover:bg-slate-50'
+            }`}
+          >
             <span>{copy.form.recurringExpense}</span>
             <span className="relative inline-flex items-center">
               <input
                 checked={fixedEnabled}
                 className="peer sr-only"
+                disabled={recurringLocked}
                 onChange={(event) => {
                   form.setValue('fixedEnabled', event.target.checked, {
                     shouldDirty: true,
@@ -700,24 +739,26 @@ export function ExpenseComposerFields({
               <span aria-hidden="true" className={pillToggleThumbClass} />
             </span>
           </label>
-          <label className="flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition hover:border-slate-200 hover:bg-slate-50">
-            <span>{copy.form.nextMonthExpense}</span>
-            <span className="relative inline-flex items-center">
-              <input
-                checked={nextMonthExpense}
-                className="peer sr-only"
-                onChange={(event) => {
-                  form.setValue('nextMonthExpense', event.target.checked, {
-                    shouldDirty: true,
-                    shouldTouch: true,
-                  });
-                }}
-                type="checkbox"
-              />
-              <span aria-hidden="true" className={pillToggleTrackClass} />
-              <span aria-hidden="true" className={pillToggleThumbClass} />
-            </span>
-          </label>
+          {editingExpense?.installment ? null : (
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition hover:border-slate-200 hover:bg-slate-50">
+              <span>{copy.form.nextMonthExpense}</span>
+              <span className="relative inline-flex items-center">
+                <input
+                  checked={nextMonthExpense}
+                  className="peer sr-only"
+                  onChange={(event) => {
+                    form.setValue('nextMonthExpense', event.target.checked, {
+                      shouldDirty: true,
+                      shouldTouch: true,
+                    });
+                  }}
+                  type="checkbox"
+                />
+                <span aria-hidden="true" className={pillToggleTrackClass} />
+                <span aria-hidden="true" className={pillToggleThumbClass} />
+              </span>
+            </label>
+          )}
           {editingExpenseId && fixedEnabled && !installmentEnabled ? (
             <label className="flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition hover:border-slate-200 hover:bg-slate-50">
               <span>{copy.form.applyToFuture}</span>
@@ -738,12 +779,19 @@ export function ExpenseComposerFields({
               </span>
             </label>
           ) : null}
-          <label className="flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition hover:border-slate-200 hover:bg-slate-50">
+          <label
+            className={`flex items-center justify-between gap-3 rounded-lg border border-transparent px-2 py-1 text-sm text-slate-700 transition ${
+              installmentsLocked
+                ? 'cursor-not-allowed opacity-60'
+                : 'hover:border-slate-200 hover:bg-slate-50'
+            }`}
+          >
             <span>{copy.form.installments}</span>
             <span className="relative inline-flex items-center">
               <input
                 checked={installmentEnabled}
                 className="peer sr-only"
+                disabled={installmentsLocked}
                 onChange={(event) => {
                   form.setValue('installmentEnabled', event.target.checked, {
                     shouldDirty: true,
@@ -839,6 +887,11 @@ export function ExpenseComposerFields({
             <div className="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-700">
               {copy.form.estimatedArs(formatMoney(projectedArsAmount.toFixed(2), locale))}
             </div>
+          ) : null}
+          {currencyCode !== 'ARS' && installmentEnabled ? (
+            <p className="px-3 text-xs leading-relaxed text-slate-600">
+              {copy.form.installmentRates}
+            </p>
           ) : null}
         </div>
       ) : null}

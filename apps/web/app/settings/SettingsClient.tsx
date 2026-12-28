@@ -27,6 +27,7 @@ import {
   joinHouseholdWithCode,
   createSuperCategory,
   getCategories,
+  getIntegrationTokens,
   getSuperCategories,
   updateCategory,
   type Passkey,
@@ -45,6 +46,7 @@ import { useRouter } from 'next/navigation';
 import { PasskeysCard } from './PasskeysCard';
 import { IntegrationTokensCard } from './IntegrationTokensCard';
 import { SplitPolicyCard } from './SplitPolicyCard';
+import { runSettingsChange, type SettingsChangeOptions } from './run-settings-change';
 
 interface SettingsClientProps {
   month: string;
@@ -364,6 +366,10 @@ export function SettingsClient({
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinLoading, setJoinLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<SettingsTabId>('profile');
+  const [integrationTokens, setIntegrationTokens] = useState(initialIntegrationTokens);
+  const [logoutDialog, setLogoutDialog] = useState<'closed' | 'open' | 'submitting'>('closed');
+  const [logoutFailed, setLogoutFailed] = useState(false);
+  const logoutErrorRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
   const [categoryRenameDialog, setCategoryRenameDialog] =
     useState<CategoryRenameDialogState | null>(null);
@@ -395,10 +401,27 @@ export function SettingsClient({
       }
     };
 
+    // Where `/logout` returns to when signing out everywhere did not work.
+    setLogoutFailed(new URLSearchParams(window.location.search).get('logout') === 'failed');
     syncTabFromHash();
     window.addEventListener('hashchange', syncTabFromHash);
     return () => window.removeEventListener('hashchange', syncTabFromHash);
   }, []);
+
+  useEffect(() => {
+    if (logoutFailed) {
+      logoutErrorRef.current?.scrollIntoView({ block: 'center' });
+    }
+  }, [logoutFailed]);
+
+  const openLogoutDialog = () => {
+    setLogoutDialog('open');
+    // The page may come from a cache older than the newest token, and then the dialog
+    // would not offer to disconnect it. If this fails, what the page knows still stands.
+    getIntegrationTokens()
+      .then(setIntegrationTokens)
+      .catch(() => undefined);
+  };
 
   const activeCategories = useMemo(
     () => categories.filter((category) => category.archivedAt === null),
@@ -450,8 +473,12 @@ export function SettingsClient({
     setSuperCategories(nextSuperCategories);
   };
 
-  const formatPostMutationRefreshError = (fallbackMessage: string, error: unknown): string =>
-    error instanceof Error ? `${fallbackMessage} ${error.message}` : fallbackMessage;
+  const saveAndReload = (
+    options: Pick<
+      SettingsChangeOptions,
+      'change' | 'changeFailedMessage' | 'reloadFailedMessage' | 'setError'
+    >,
+  ) => runSettingsChange({ ...options, reload: loadSettings, setSaving });
 
   const onUpdateDisplayName = async () => {
     if (!currentUserId) {
@@ -578,34 +605,23 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setCategoryError(null);
-      await createCategory({
-        name: categoryName.trim(),
-        icon: selectedCategoryIcon,
-        superCategoryId: categorySuperCategoryId === 'unassigned' ? null : categorySuperCategoryId,
-      });
-      setCategoryName('');
-      setCategoryIconOverride(null);
-      setShowCategoryIcons(false);
-      setCategorySuperCategoryId('unassigned');
-    } catch (categoryError) {
-      setCategoryError(
-        categoryError instanceof Error ? categoryError.message : copy.errors.createCategory,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.categoryCreated, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setCategoryError,
+      changeFailedMessage: copy.errors.createCategory,
+      reloadFailedMessage: copy.refreshErrors.categoryCreated,
+      change: async () => {
+        await createCategory({
+          name: categoryName.trim(),
+          icon: selectedCategoryIcon,
+          superCategoryId:
+            categorySuperCategoryId === 'unassigned' ? null : categorySuperCategoryId,
+        });
+        setCategoryName('');
+        setCategoryIconOverride(null);
+        setShowCategoryIcons(false);
+        setCategorySuperCategoryId('unassigned');
+      },
+    });
   };
 
   const onRenameCategory = async (category: Category) => {
@@ -630,55 +646,31 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setCategoryError(null);
-      await updateCategory(categoryRenameDialog.category.id, {
-        name: nextName,
-        icon: categoryRenameDialog.nextIcon,
-      });
-      setCategoryRenameDialog(null);
-    } catch (renameError) {
-      setCategoryError(
-        renameError instanceof Error ? renameError.message : copy.errors.renameCategory,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.categoryRenamed, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setCategoryError,
+      changeFailedMessage: copy.errors.renameCategory,
+      reloadFailedMessage: copy.refreshErrors.categoryRenamed,
+      change: async () => {
+        await updateCategory(categoryRenameDialog.category.id, {
+          name: nextName,
+          icon: categoryRenameDialog.nextIcon,
+        });
+        setCategoryRenameDialog(null);
+      },
+    });
   };
 
   const onAssignCategory = async (category: Category, nextSuperCategoryId: string) => {
-    try {
-      setSaving(true);
-      setCategoryError(null);
-      await assignCategorySuperCategory(category.id, {
-        superCategoryId: nextSuperCategoryId === 'unassigned' ? null : nextSuperCategoryId,
-      });
-    } catch (assignError) {
-      setCategoryError(
-        assignError instanceof Error ? assignError.message : copy.errors.assignCategory,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.categoryUpdated, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setCategoryError,
+      changeFailedMessage: copy.errors.assignCategory,
+      reloadFailedMessage: copy.refreshErrors.categoryUpdated,
+      change: async () => {
+        await assignCategorySuperCategory(category.id, {
+          superCategoryId: nextSuperCategoryId === 'unassigned' ? null : nextSuperCategoryId,
+        });
+      },
+    });
   };
 
   const onArchiveCategory = async (category: Category) => {
@@ -693,27 +685,15 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setCategoryError(null);
-      await archiveCategory(categoryArchiveDialog.category.id);
-      setCategoryArchiveDialog(null);
-    } catch (archiveError) {
-      setCategoryError(
-        archiveError instanceof Error ? archiveError.message : copy.errors.archiveCategory,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.categoryArchived, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setCategoryError,
+      changeFailedMessage: copy.errors.archiveCategory,
+      reloadFailedMessage: copy.refreshErrors.categoryArchived,
+      change: async () => {
+        await archiveCategory(categoryArchiveDialog.category.id);
+        setCategoryArchiveDialog(null);
+      },
+    });
   };
 
   const onUnarchiveCategory = async (category: Category) => {
@@ -721,26 +701,14 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setCategoryError(null);
-      await unarchiveCategory(category.id);
-    } catch (unarchiveError) {
-      setCategoryError(
-        unarchiveError instanceof Error ? unarchiveError.message : copy.errors.unarchiveCategory,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.categoryRestored, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setCategoryError,
+      changeFailedMessage: copy.errors.unarchiveCategory,
+      reloadFailedMessage: copy.refreshErrors.categoryRestored,
+      change: async () => {
+        await unarchiveCategory(category.id);
+      },
+    });
   };
 
   const onCreateSuperCategory = async () => {
@@ -748,37 +716,25 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setSuperCategoryError(null);
-      const nextSortOrder =
-        sortedActiveSuperCategories.length > 0
-          ? Math.max(...sortedActiveSuperCategories.map((entry) => entry.sortOrder)) + 10
-          : 10;
-      await createSuperCategory({
-        name: superCategoryName.trim(),
-        icon: selectedSuperCategoryIcon,
-        sortOrder: nextSortOrder,
-      });
-      setSuperCategoryName('');
-      setSuperCategoryIconOverride(null);
-      setShowSuperCategoryIcons(false);
-    } catch (superCategoryError) {
-      setSuperCategoryError(
-        superCategoryError instanceof Error ? superCategoryError.message : copy.errors.createGroup,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setSuperCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.groupCreated, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setSuperCategoryError,
+      changeFailedMessage: copy.errors.createGroup,
+      reloadFailedMessage: copy.refreshErrors.groupCreated,
+      change: async () => {
+        const nextSortOrder =
+          sortedActiveSuperCategories.length > 0
+            ? Math.max(...sortedActiveSuperCategories.map((entry) => entry.sortOrder)) + 10
+            : 10;
+        await createSuperCategory({
+          name: superCategoryName.trim(),
+          icon: selectedSuperCategoryIcon,
+          sortOrder: nextSortOrder,
+        });
+        setSuperCategoryName('');
+        setSuperCategoryIconOverride(null);
+        setShowSuperCategoryIcons(false);
+      },
+    });
   };
 
   const onRenameSuperCategory = async (superCategory: SuperCategory) => {
@@ -807,30 +763,18 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setSuperCategoryError(null);
-      await updateSuperCategory(superCategoryRenameDialog.superCategory.id, {
-        name: nextName,
-        icon: superCategoryRenameDialog.nextIcon,
-      });
-      setSuperCategoryRenameDialog(null);
-    } catch (renameError) {
-      setSuperCategoryError(
-        renameError instanceof Error ? renameError.message : copy.errors.renameGroup,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setSuperCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.groupRenamed, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setSuperCategoryError,
+      changeFailedMessage: copy.errors.renameGroup,
+      reloadFailedMessage: copy.refreshErrors.groupRenamed,
+      change: async () => {
+        await updateSuperCategory(superCategoryRenameDialog.superCategory.id, {
+          name: nextName,
+          icon: superCategoryRenameDialog.nextIcon,
+        });
+        setSuperCategoryRenameDialog(null);
+      },
+    });
   };
 
   const onArchiveSuperCategory = async (superCategory: SuperCategory) => {
@@ -848,32 +792,20 @@ export function SettingsClient({
       return;
     }
 
-    try {
-      setSaving(true);
-      setSuperCategoryError(null);
-      await archiveSuperCategory(superCategoryArchiveDialog.superCategory.id, {
-        replacementSuperCategoryId:
-          superCategoryArchiveDialog.replacementSuperCategoryId === 'unassigned'
-            ? undefined
-            : superCategoryArchiveDialog.replacementSuperCategoryId,
-      });
-      setSuperCategoryArchiveDialog(null);
-    } catch (archiveError) {
-      setSuperCategoryError(
-        archiveError instanceof Error ? archiveError.message : copy.errors.archiveGroup,
-      );
-      return;
-    }
-
-    try {
-      await loadSettings();
-    } catch (refreshError) {
-      setSuperCategoryError(
-        formatPostMutationRefreshError(copy.refreshErrors.groupArchived, refreshError),
-      );
-    } finally {
-      setSaving(false);
-    }
+    await saveAndReload({
+      setError: setSuperCategoryError,
+      changeFailedMessage: copy.errors.archiveGroup,
+      reloadFailedMessage: copy.refreshErrors.groupArchived,
+      change: async () => {
+        await archiveSuperCategory(superCategoryArchiveDialog.superCategory.id, {
+          replacementSuperCategoryId:
+            superCategoryArchiveDialog.replacementSuperCategoryId === 'unassigned'
+              ? undefined
+              : superCategoryArchiveDialog.replacementSuperCategoryId,
+        });
+        setSuperCategoryArchiveDialog(null);
+      },
+    });
   };
 
   const getSuperCategoryToneClasses = (name: string) => {
@@ -930,6 +862,47 @@ export function SettingsClient({
       subtitle={copy.shellSubtitle}
       locale={resolvedLocale}
     >
+      {logoutDialog !== 'closed' ? (
+        <ViewportModal
+          onDismiss={() => (logoutDialog === 'submitting' ? undefined : setLogoutDialog('closed'))}
+        >
+          <DialogFrame title={copy.logoutEverywhereTitle}>
+            <form action="/logout" method="post" onSubmit={() => setLogoutDialog('submitting')}>
+              <input name="scope" type="hidden" value="all" />
+              <p className="mt-3 text-sm leading-relaxed text-ink-muted">
+                {copy.logoutEverywhereDescription}
+              </p>
+              {integrationTokens.length > 0 ? (
+                <div className="mt-5 rounded-xl border border-stroke bg-surface-muted/60 p-4">
+                  <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-semibold text-ink-strong">
+                    <input
+                      aria-describedby="logout-integrations-help"
+                      className="h-5 w-5 shrink-0 accent-brand-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
+                      name="revokeIntegrationTokens"
+                      type="checkbox"
+                      value="true"
+                    />
+                    {copy.logoutIntegrations}
+                  </label>
+                  <p
+                    className="mt-1 pl-8 text-sm leading-relaxed text-ink-muted"
+                    id="logout-integrations-help"
+                  >
+                    {copy.logoutIntegrationsHelp}
+                  </p>
+                </div>
+              ) : null}
+              <DialogActions
+                busy={logoutDialog === 'submitting'}
+                cancelLabel={shared.cancel}
+                confirmLabel={copy.logoutEverywhere}
+                onCancel={() => setLogoutDialog('closed')}
+              />
+            </form>
+          </DialogFrame>
+        </ViewportModal>
+      ) : null}
+
       {categoryRenameDialog ? (
         <ViewportModal onDismiss={() => (saving ? undefined : setCategoryRenameDialog(null))}>
           <DialogFrame title={copy.renameCategoryTitle}>
@@ -1390,7 +1363,11 @@ export function SettingsClient({
           locale={resolvedLocale}
         />
 
-        <IntegrationTokensCard initialTokens={initialIntegrationTokens} locale={resolvedLocale} />
+        <IntegrationTokensCard
+          locale={resolvedLocale}
+          onTokensChange={setIntegrationTokens}
+          tokens={integrationTokens}
+        />
 
         <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1407,17 +1384,25 @@ export function SettingsClient({
                   {copy.logout}
                 </button>
               </form>
-              <form action="/logout" className="w-full sm:w-auto" method="post">
-                <input name="scope" type="hidden" value="all" />
-                <button
-                  className="inline-flex min-h-11 w-full items-center justify-center rounded-xl px-5 py-3 text-base font-semibold text-ink-soft underline decoration-slate-300 underline-offset-4 hover:text-ink-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2 sm:w-auto"
-                  type="submit"
-                >
-                  {copy.logoutEverywhere}
-                </button>
-              </form>
+              <button
+                aria-haspopup="dialog"
+                className="inline-flex min-h-11 w-full items-center justify-center rounded-xl px-5 py-3 text-base font-semibold text-ink-soft underline decoration-slate-300 underline-offset-4 hover:text-ink-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2 sm:w-auto"
+                onClick={openLogoutDialog}
+                type="button"
+              >
+                {copy.logoutEverywhere}
+              </button>
             </div>
           </div>
+          {logoutFailed ? (
+            <div
+              className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              ref={logoutErrorRef}
+              role="alert"
+            >
+              {copy.logoutEverywhereFailed}
+            </div>
+          ) : null}
         </div>
       </section>
 

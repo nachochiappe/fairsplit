@@ -315,6 +315,67 @@ describe('Household onboarding', () => {
     });
   });
 
+  describe('joining a household with a custom split', () => {
+    const policy = (userId: string, householdId: string) =>
+      request(app)
+        .get('/api/household/split-policy')
+        .set(
+          'x-fairsplit-session',
+          sessionFor({ id: userId, householdId, onboardingHouseholdDecisionAt: new Date() }),
+        );
+    const setShares = (shares: Record<string, string>) =>
+      prisma.household.update({
+        where: { id: inviterHouseholdId },
+        data: {
+          splitMethod: 'custom',
+          splitShares: {
+            create: Object.entries(shares).map(([userId, percentage]) => ({ userId, percentage })),
+          },
+        },
+      });
+
+    it('returns to the income split when the percentages were set by someone living alone', async () => {
+      await setShares({ [inviterUserId]: '100.00' });
+      const invite = await createInvite();
+      const joiner = await createPendingUser('split-joiner');
+
+      const response = await request(app)
+        .post('/api/household/join-with-code')
+        .set('x-fairsplit-session', sessionFor(joiner))
+        .send({ code: invite.code });
+
+      expect(response.status).toBe(200);
+      expect((await policy(inviterUserId, inviterHouseholdId)).body.method).toBe('income');
+      expect(
+        await prisma.householdSplitShare.count({ where: { householdId: inviterHouseholdId } }),
+      ).toBe(0);
+    });
+
+    it('keeps percentages that two members had already agreed on', async () => {
+      seq += 1;
+      const partner = await prisma.user.create({
+        data: {
+          name: `Split partner ${suffix}`,
+          authUserId: `auth-split-partner-${suffix}-${seq}`,
+          householdId: inviterHouseholdId,
+          onboardingHouseholdDecisionAt: new Date(),
+        },
+      });
+      createdUserIds.push(partner.id);
+      await setShares({ [inviterUserId]: '60.00', [partner.id]: '40.00' });
+      const invite = await createInvite();
+      const joiner = await createPendingUser('split-third');
+
+      const response = await request(app)
+        .post('/api/household/join-with-code')
+        .set('x-fairsplit-session', sessionFor(joiner))
+        .send({ code: invite.code });
+
+      expect(response.status).toBe(200);
+      expect((await policy(inviterUserId, inviterHouseholdId)).body.method).toBe('custom');
+    });
+  });
+
   describe('POST /api/household/skip-setup', () => {
     it('gives a pending user a household of their own', async () => {
       const solo = await createPendingUser('solo');

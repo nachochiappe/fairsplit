@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { prisma } from '@fairsplit/db';
 import { createApp } from '../src/app';
 import { issueSessionToken } from '../src/lib/session';
@@ -128,6 +128,87 @@ describe('logout', () => {
       const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
       const freshToken = issueSessionToken(user, process.env.FAIRSPLIT_SESSION_SECRET!);
       expect((await setupStatus(freshToken)).status).toBe(200);
+    });
+
+    describe('with integration tokens', () => {
+      const revokedEarlier = new Date('2020-01-01T00:00:00.000Z');
+      let roommateId = '';
+
+      const addToken = (owner: string, name: string, revokedAt: Date | null = null) =>
+        prisma.integrationToken.create({
+          data: {
+            name,
+            userId: owner,
+            revokedAt,
+            tokenHash: `${name}-${suffix}`,
+            tokenPrefix: 'fsp_test',
+          },
+        });
+      const logoutAll = (body?: unknown) =>
+        request(app)
+          .post('/api/auth/logout-all')
+          .set('x-fairsplit-session', laptopToken)
+          .send(body as object);
+      const activeTokens = async () => {
+        const tokens = await prisma.integrationToken.findMany({
+          where: { userId: { in: [userId, roommateId] }, revokedAt: null },
+          orderBy: { name: 'asc' },
+        });
+        return tokens.map((token) => token.name);
+      };
+
+      beforeAll(async () => {
+        const roommate = await prisma.user.create({
+          data: { name: `Roommate ${suffix}`, householdId },
+        });
+        roommateId = roommate.id;
+      });
+
+      beforeEach(async () => {
+        await addToken(userId, 'codex');
+        await addToken(userId, 'mcp');
+        await addToken(userId, 'old', revokedEarlier);
+        await addToken(roommateId, 'roommate');
+      });
+
+      afterEach(async () => {
+        await prisma.integrationToken.deleteMany({
+          where: { userId: { in: [userId, roommateId] } },
+        });
+      });
+
+      afterAll(async () => {
+        await prisma.user.delete({ where: { id: roommateId } });
+      });
+
+      it.each([undefined, {}, { revokeIntegrationTokens: false }])(
+        'keeps them unless asked otherwise (%j)',
+        async (body) => {
+          expect((await logoutAll(body)).status).toBe(204);
+          expect((await setupStatus(phoneToken)).status).toBe(401);
+          expect(await activeTokens()).toEqual(['codex', 'mcp', 'roommate']);
+        },
+      );
+
+      it('revokes the active tokens of that user when asked to', async () => {
+        expect((await logoutAll({ revokeIntegrationTokens: true })).status).toBe(204);
+
+        expect((await setupStatus(phoneToken)).status).toBe(401);
+        expect(await activeTokens()).toEqual(['roommate']);
+        const old = await prisma.integrationToken.findFirstOrThrow({
+          where: { userId, name: 'old' },
+        });
+        expect(old.revokedAt).toEqual(revokedEarlier);
+      });
+
+      it.each(['true', 1, null, []])(
+        'refuses %j as the answer and signs nobody out',
+        async (revokeIntegrationTokens) => {
+          expect((await logoutAll({ revokeIntegrationTokens })).status).toBe(400);
+          expect((await setupStatus(laptopToken)).status).toBe(200);
+          expect(await activeTokens()).toEqual(['codex', 'mcp', 'roommate']);
+        },
+      );
     });
   });
 });

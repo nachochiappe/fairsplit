@@ -41,6 +41,11 @@ function sign(payloadB64: string, secret: string): string {
   return createHmac('sha256', secret).update(payloadB64).digest('base64url');
 }
 
+function encodeClaims(claims: SessionClaims, secret: string): string {
+  const payloadB64 = toBase64Url(JSON.stringify(claims));
+  return `${payloadB64}.${sign(payloadB64, secret)}`;
+}
+
 function assertValidSecret(secret: string | undefined): asserts secret is string {
   if (!isSecureSessionSecret(secret, { allowTestSecret: process.env.NODE_ENV === 'test' })) {
     throw new Error(SESSION_SECRET_CONFIGURATION_ERROR);
@@ -75,10 +80,17 @@ export function issueSessionToken(
     iat: issuedAt,
     exp: issuedAt + SESSION_TTL_SECONDS,
   };
-  const payload = JSON.stringify(claims);
-  const payloadB64 = toBase64Url(payload);
-  const signature = sign(payloadB64, secret);
-  return `${payloadB64}.${signature}`;
+  return encodeClaims(claims, secret);
+}
+
+/**
+ * Restates an existing session once household setup is done. It stays the same
+ * session: keeping `sid` means logging out still ends it, and keeping `exp` means a
+ * token cannot be renewed forever.
+ */
+export function refreshSessionToken(session: SessionClaims, secret: string): string {
+  assertValidSecret(secret);
+  return encodeClaims({ ...session, needsHouseholdSetup: false }, secret);
 }
 
 export function verifySessionToken(token: string, secret: string): SessionClaims | null {

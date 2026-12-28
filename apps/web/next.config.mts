@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NextConfig } from 'next';
+import { resolveMcpDestination } from './mcp-destination.ts';
 import { createSecurityHeaders } from './security-headers.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,7 +16,10 @@ const nextConfig: NextConfig = {
     return [
       {
         source: '/mcp',
-        destination: 'https://fairsplit-mcp.onrender.com/mcp',
+        destination: resolveMcpDestination({
+          isDevelopment: process.env.NODE_ENV !== 'production',
+          configuredUrl: process.env.FAIRSPLIT_MCP_URL,
+        }),
       },
     ];
   },

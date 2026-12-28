@@ -6,6 +6,7 @@ import {
   type HouseholdSplitPolicy,
   updateHouseholdSplitPolicy,
 } from '../../lib/api';
+import { formatNames, isSplitChanged } from '../../lib/household-split';
 import { localeTags, t } from '../../lib/i18n';
 
 interface SplitPolicyCardProps {
@@ -17,11 +18,6 @@ type ShareDraft = Record<string, string>;
 
 function toShareDraft(policy: HouseholdSplitPolicy): ShareDraft {
   return Object.fromEntries(policy.shares.map((share) => [share.userId, share.percentage]));
-}
-
-function normalizedPercentage(value: string): string {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed.toFixed(2) : value;
 }
 
 export function SplitPolicyCard({ initialPolicy, locale }: SplitPolicyCardProps) {
@@ -46,14 +42,10 @@ export function SplitPolicyCard({ initialPolicy, locale }: SplitPolicyCardProps)
     return shares[share.userId] !== '' && Number.isFinite(value) && value >= 0 && value <= 100;
   });
   const customSplitIsValid = sharesAreValid && Math.abs(total - 100) < 0.001;
-  const savedShares = toShareDraft(savedPolicy);
-  const isDirty =
-    method !== savedPolicy.method ||
-    savedPolicy.shares.some(
-      (share) =>
-        normalizedPercentage(shares[share.userId] ?? '') !==
-        normalizedPercentage(savedShares[share.userId] ?? ''),
-    );
+  const isDirty = isSplitChanged(savedPolicy, method, shares);
+  const missingNames = savedPolicy.shares
+    .filter((share) => share.percentageMissing)
+    .map((share) => share.userName);
 
   const updateShare = (userId: string, nextValue: string) => {
     setSuccess(null);
@@ -186,7 +178,9 @@ export function SplitPolicyCard({ initialPolicy, locale }: SplitPolicyCardProps)
               <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
                 <div>
                   <h3 className="text-lg font-semibold text-ink-strong">{copy.customHeading}</h3>
-                  <p className="mt-1 text-sm leading-relaxed text-ink-muted">{copy.customHelp}</p>
+                  <p className="mt-1 text-sm leading-relaxed text-ink-muted">
+                    {savedPolicy.shares.length === 2 ? copy.customHelpPair : copy.customHelp}
+                  </p>
                 </div>
                 <p
                   className={`shrink-0 text-sm font-semibold tabular-nums ${
@@ -200,6 +194,15 @@ export function SplitPolicyCard({ initialPolicy, locale }: SplitPolicyCardProps)
                   %
                 </p>
               </div>
+
+              {missingNames.length > 0 ? (
+                <p
+                  className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-relaxed text-amber-950"
+                  role="status"
+                >
+                  {copy.missingPercentage(formatNames(missingNames, locale), missingNames.length)}
+                </p>
+              ) : null}
 
               {savedPolicy.shares.length === 2 && firstShare && secondShare ? (
                 <div className="mt-5">
@@ -233,7 +236,9 @@ export function SplitPolicyCard({ initialPolicy, locale }: SplitPolicyCardProps)
                     <span className="text-sm font-medium text-ink-base">{share.userName}</span>
                     <span className="relative mt-2 block">
                       <input
-                        aria-describedby={!customSplitIsValid ? 'split-percentage-error' : undefined}
+                        aria-describedby={
+                          !customSplitIsValid ? 'split-percentage-error' : undefined
+                        }
                         aria-invalid={!customSplitIsValid}
                         className="h-12 w-full rounded-xl border border-slate-300 bg-white px-4 pr-10 text-base font-semibold tabular-nums text-ink-strong shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2"
                         id={`split-share-${share.userId}`}

@@ -5,6 +5,7 @@ import {
   MAX_INSTALLMENT_COUNT,
   MAX_MONEY_AMOUNT,
 } from '@fairsplit/shared';
+import type { createExpense, Expense, updateExpense } from '../../lib/api';
 import { addMonths } from '../../lib/month';
 
 export const supportedCurrencyCodes = ['ARS', 'USD', 'EUR'] as const;
@@ -161,4 +162,105 @@ export function createExpenseFormDefaults({
     installmentEntryMode: 'total',
     totalAmount: undefined,
   };
+}
+
+/** The form as it opens for an existing expense, which is also what an edit is compared with. */
+export function toExpenseFormValues(expense: Expense): ExpenseForm {
+  const originalTotalAmount = expense.installment?.originalTotalAmount ?? null;
+
+  return {
+    date: expense.date,
+    description: expense.description,
+    categoryId: expense.categoryId,
+    amount: Number(expense.amountOriginal),
+    currencyCode: toSupportedCurrencyCode(expense.currencyCode),
+    fxRate: Number(expense.fxRateUsed),
+    paidByUserId: expense.paidByUserId,
+    fixedEnabled: expense.fixed.enabled,
+    // Later installments keep the purchase date, so their month says nothing here.
+    nextMonthExpense:
+      !expense.installment && expense.month === addMonths(dateInputValueToMonth(expense.date), 1),
+    applyToFuture: expense.fixed.enabled,
+    installmentEnabled: Boolean(expense.installment),
+    installmentCount: expense.installment?.total ?? 2,
+    installmentEntryMode:
+      expense.installment && originalTotalAmount === null ? 'perInstallment' : 'total',
+    totalAmount: originalTotalAmount === null ? undefined : Number(originalTotalAmount),
+  };
+}
+
+type InstallmentInput = NonNullable<Parameters<typeof createExpense>[0]['installment']>;
+
+export function toInstallmentInput(values: ExpenseForm): InstallmentInput {
+  const isTotal = values.installmentEntryMode === 'total';
+  return {
+    enabled: true,
+    count: values.installmentCount,
+    entryMode: values.installmentEntryMode,
+    perInstallmentAmount: isTotal ? undefined : values.amount,
+    totalAmount: isTotal ? values.totalAmount : undefined,
+  };
+}
+
+export type ExpenseUpdatePayload = Parameters<typeof updateExpense>[1];
+
+/**
+ * Only what the user changed. An edit can reach other months of a series, and there
+ * a repeated field is not harmless: it replaces values that differ per month, such
+ * as an amount rounded to add up to a total or the exchange rate of the purchase.
+ */
+export function buildExpenseUpdate(expense: Expense, values: ExpenseForm): ExpenseUpdatePayload {
+  const initial = toExpenseFormValues(expense);
+  const payload: ExpenseUpdatePayload = {};
+
+  if (values.date !== initial.date) {
+    payload.date = values.date;
+  }
+  if (values.description !== initial.description) {
+    payload.description = values.description;
+  }
+  if (values.categoryId !== initial.categoryId) {
+    payload.categoryId = values.categoryId;
+  }
+  if (values.paidByUserId !== initial.paidByUserId) {
+    payload.paidByUserId = values.paidByUserId;
+  }
+
+  if (
+    !expense.installment &&
+    (values.date !== initial.date || values.nextMonthExpense !== initial.nextMonthExpense)
+  ) {
+    // Unlike a new expense, an existing one may be open in a month other than the one
+    // it was entered from, so the toggle counts from the date. The month is sent even
+    // if it stays the same: a date on its own takes the expense along to its month.
+    payload.month = addMonths(dateInputValueToMonth(values.date), values.nextMonthExpense ? 1 : 0);
+  }
+  const monthChanged = payload.month !== undefined && payload.month !== expense.month;
+
+  if (
+    values.currencyCode !== initial.currencyCode ||
+    (monthChanged && values.currencyCode !== DEFAULT_CURRENCY_CODE)
+  ) {
+    payload.currencyCode = values.currencyCode;
+    payload.fxRate = values.fxRate;
+  } else if (values.currencyCode !== DEFAULT_CURRENCY_CODE && values.fxRate !== initial.fxRate) {
+    payload.fxRate = values.fxRate;
+  }
+
+  if (!values.installmentEnabled) {
+    if (values.amount !== initial.amount) {
+      payload.amount = values.amount;
+    }
+  } else if (
+    !expense.installment ||
+    values.installmentCount !== initial.installmentCount ||
+    values.installmentEntryMode !== initial.installmentEntryMode ||
+    (values.installmentEntryMode === 'total'
+      ? values.totalAmount !== initial.totalAmount
+      : values.amount !== initial.amount)
+  ) {
+    payload.installment = toInstallmentInput(values);
+  }
+
+  return payload;
 }

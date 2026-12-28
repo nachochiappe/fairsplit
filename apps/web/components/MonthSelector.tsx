@@ -27,6 +27,10 @@ export function MonthSelector({ month, locale, mobileCompact = false }: MonthSel
   }, [month, setNavigationPending]);
 
   const onMonthChange = (nextMonth: string) => {
+    // Clearing the field reports an empty value, which is not a month to go to.
+    if (!nextMonth) {
+      return;
+    }
     const params = new URLSearchParams(searchParams.toString());
     params.set('month', nextMonth);
     setPendingMonth(nextMonth);

@@ -92,6 +92,63 @@ describe('Fairsplit MCP server', () => {
     await server.close();
   });
 
+  it('generates the month before listing it and reports what could not be generated', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(url)).pathname.replace('/api', '');
+        requests.push(`${init?.method ?? 'GET'} ${path}`);
+        if (path === '/expenses/materialize') {
+          expect(JSON.parse(String(init?.body))).toEqual({ month: '2099-12' });
+          return Response.json({ month: '2099-12', warnings: ['Missing rate', 'Not generated'] });
+        }
+        return Response.json(
+          path === '/expenses' ? { expenses: [{ id: 'rent' }], warnings: ['Missing rate'] } : [],
+        );
+      }),
+    );
+    const { client, server } = await connectedClient();
+
+    const result = await client.callTool({ name: 'list_month', arguments: { month: '2099-12' } });
+
+    expect(requests[0]).toBe('POST /expenses/materialize');
+    expect([...requests].sort()).toEqual([
+      'GET /expenses',
+      'GET /incomes',
+      'POST /expenses/materialize',
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      expenses: [{ id: 'rent' }],
+      warnings: ['Missing rate', 'Not generated'],
+    });
+
+    await client.close();
+    await server.close();
+  });
+
+  it.each([
+    ['only the given occurrence by default', {}, 'single'],
+    ['as many occurrences as asked for', { applyScope: 'future' }, 'future'],
+  ])('deletes %s', async (_label, scopeArgument, applyScope) => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => {
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { client, server } = await connectedClient();
+
+    const result = await client.callTool({
+      name: 'delete_expense',
+      arguments: { id: 'expense-1', ...scopeArgument },
+    });
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({ applyScope });
+    expect(result.structuredContent).toEqual({ deleted: true, id: 'expense-1', applyScope });
+
+    await client.close();
+    await server.close();
+  });
+
   it('returns API failures as tool errors instead of protocol failures', async () => {
     vi.stubGlobal(
       'fetch',

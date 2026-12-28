@@ -52,6 +52,8 @@ export interface Expense {
     total: number;
     isGenerated: boolean;
     source?: string;
+    /** The purchase total, when the series was entered as one. */
+    originalTotalAmount?: string | null;
   };
 }
 
@@ -133,7 +135,11 @@ export interface SettlementResponse {
   fairShareByUser: Record<string, string>;
   paidByUser: Record<string, string>;
   differenceByUser: Record<string, string>;
+  /** Missing when the API is older than this build. */
+  transfers?: Array<{ fromUserId: string; toUserId: string; amount: string }>;
   transfer: null | { fromUserId: string; toUserId: string; amount: string };
+  /** Members who count as 0% of a custom split because nobody has set their percentage. */
+  userIdsWithoutPercentage?: string[];
 }
 
 export interface ExpenseCategoryTotal {
@@ -214,6 +220,8 @@ export interface HouseholdSplitPolicy {
     userId: string;
     userName: string;
     percentage: string;
+    /** Set when the 0% shown was never saved, because the member joined later. */
+    percentageMissing?: boolean;
   }>;
 }
 
@@ -387,15 +395,47 @@ export async function getIncomes(month: string, init?: NextRequestInit): Promise
   return parseResponse<Income[]>(response);
 }
 
+export interface IncomeEntryInput {
+  description: string;
+  amount: number;
+  currencyCode?: string;
+  fxRate?: number;
+}
+
+export async function createIncome(
+  payload: IncomeEntryInput & { month: string; userId: string },
+): Promise<Income> {
+  const response = await fetchFromApi(`${API_BASE_URL}/incomes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Income>(response);
+}
+
+export async function updateIncome(id: string, payload: IncomeEntryInput): Promise<Income> {
+  const response = await fetchFromApi(`${API_BASE_URL}/incomes/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Income>(response);
+}
+
+export async function deleteIncome(id: string): Promise<void> {
+  const response = await fetchFromApi(`${API_BASE_URL}/incomes/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!response.ok) {
+    await throwApiError(response, 'Delete failed');
+  }
+}
+
+/** Replaces everything the user has in the month, including what others added meanwhile. */
 export async function replaceIncomesForUser(payload: {
   month: string;
   userId: string;
-  entries: Array<{
-    description: string;
-    amount: number;
-    currencyCode?: string;
-    fxRate?: number;
-  }>;
+  entries: IncomeEntryInput[];
 }): Promise<Income[]> {
   const response = await fetchFromApi(`${API_BASE_URL}/incomes`, {
     method: 'PUT',
@@ -863,6 +903,19 @@ export async function deleteIntegrationToken(id: string): Promise<void> {
   if (!response.ok) {
     await throwApiError(response, 'Failed to revoke integration token');
   }
+}
+
+/**
+ * Picks up a household choice made on another device. The new session travels in the
+ * cookie; the response only says whether there is still something to choose.
+ */
+export async function refreshSession(): Promise<{ needsHouseholdSetup: boolean }> {
+  const response = await fetchFromApi(`${API_BASE_URL}/auth/session/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return parseResponse<{ needsHouseholdSetup: boolean }>(response);
 }
 
 export async function skipHouseholdSetup(init?: NextRequestInit): Promise<AuthLinkResponse> {

@@ -78,7 +78,7 @@ describe('installment expenses', () => {
     await prisma.$disconnect();
   });
 
-  it('creates installment rows and lazily generates upcoming months', async () => {
+  it('creates installment rows for the upcoming months', async () => {
     const purchaseDate = `${monthA}-10`;
     const createResponse = await request(app).post('/api/expenses').set('x-fairsplit-session', sessionToken).send({
       month: monthA,

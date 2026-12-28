@@ -121,6 +121,14 @@ export class FairsplitApiClient {
     return this.request(`/expenses?month=${encodeURIComponent(month)}`);
   }
 
+  /** Generates the recurring and installment expenses that are due in the month. */
+  materializeMonth(month: string): Promise<{ warnings: string[] }> {
+    return this.request('/expenses/materialize', {
+      method: 'POST',
+      body: JSON.stringify({ month }),
+    });
+  }
+
   createIncome(input: Record<string, unknown>): Promise<Income> {
     return this.request('/incomes', { method: 'POST', body: JSON.stringify(input) });
   }
@@ -147,10 +155,10 @@ export class FairsplitApiClient {
     });
   }
 
-  deleteExpense(id: string, applyScope?: 'single' | 'future' | 'all'): Promise<void> {
+  deleteExpense(id: string, applyScope: 'single' | 'future' | 'all'): Promise<void> {
     return this.request(`/expenses/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      body: JSON.stringify(applyScope ? { applyScope } : {}),
+      body: JSON.stringify({ applyScope }),
     });
   }
 }

@@ -1,6 +1,8 @@
 import { PrismaClient } from '@prisma/client';
 import { assertSafeDatabaseUrl } from './database-url';
 
+export type { Prisma } from '@prisma/client';
+
 assertSafeDatabaseUrl();
 
 const globalForPrisma = globalThis as unknown as {

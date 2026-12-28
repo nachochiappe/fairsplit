@@ -32,6 +32,23 @@ export function mergeUniqueExpenses(expenses: Expense[]): Expense[] {
   return Array.from(dedupedById.values());
 }
 
+/**
+ * Adds rows that were still loading while the list may have changed. The list knows
+ * better: it holds what other sections loaded and what the user did meanwhile, so a
+ * loaded row neither replaces one it already has nor brings back one it dropped.
+ */
+export function mergeLoadedExpenses(
+  current: Expense[],
+  loaded: Expense[],
+  removedIds: ReadonlySet<string>,
+): Expense[] {
+  const listedIds = new Set(current.map((expense) => expense.id));
+  return mergeUniqueExpenses([
+    ...current,
+    ...loaded.filter((expense) => !listedIds.has(expense.id) && !removedIds.has(expense.id)),
+  ]);
+}
+
 export function getExpenseSectionKey(expense: Expense): ExpenseSectionKey {
   if (expense.fixed.enabled) {
     return 'fixed';

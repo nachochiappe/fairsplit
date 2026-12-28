@@ -85,6 +85,24 @@ describe('API logging', () => {
     expect(levels).not.toContain(60);
   });
 
+  it.each([
+    ['malformed JSON', 400, '{"accessToken": "private-value"'],
+    ['a body that is too large', 413, JSON.stringify({ accessToken: 'private-value'.repeat(20_000) })],
+  ])('answers %s with %i and a warning that leaves the body out', async (_label, status, body) => {
+    const response = await request(app)
+      .post('/api/auth/link')
+      .set('content-type', 'application/json')
+      .send(body);
+
+    expect(response.status).toBe(status);
+    expect(response.body.error).toEqual(expect.any(String));
+
+    const levels = await readLogLevels(() => logBuffer);
+    expect(levels).toContain(40);
+    expect(levels).not.toContain(50);
+    expect(logBuffer).not.toContain('private-value');
+  });
+
   it('logs unexpected exceptions exactly once with request id and 500 status', async () => {
     const response = await request(app)
       .get('/api/test/unexpected-error')

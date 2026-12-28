@@ -5,11 +5,16 @@ import { AppShell } from '../../components/AppShell';
 import { MonthSelector } from '../../components/MonthSelector';
 import { ViewportModal } from '../../components/ViewportModal';
 import {
+  createIncome,
+  deleteIncome,
+  getExchangeRates,
   getIncomes,
   replaceIncomesForUser,
+  updateIncome,
   type AppLocale,
   type ExchangeRate,
   type Income,
+  type IncomeEntryInput,
   type User,
 } from '../../lib/api';
 import { localeTags, t } from '../../lib/i18n';
@@ -20,6 +25,7 @@ import {
   type IncomeDraft,
 } from './IncomeEntryForm';
 import { IncomeActionMenu } from './IncomeActionMenu';
+import { buildCopiedIncomes } from './copy-incomes';
 
 interface IncomesClientProps {
   month: string;
@@ -29,15 +35,18 @@ interface IncomesClientProps {
   locale: AppLocale;
 }
 
+type SavedIncomeDraft = IncomeDraft & { id: string };
+
 interface ActiveIncomeEditor {
   draft: IncomeDraft;
-  index: number | null;
+  /** Null while adding. */
+  incomeId: string | null;
   userId: string;
 }
 
 interface PendingIncomeRemoval {
   description: string;
-  index: number;
+  incomeId: string;
   userId: string;
 }
 
@@ -120,8 +129,8 @@ function getPartnerTone(index: number): (typeof partnerToneClasses)[number] {
   return partnerToneClasses[index % partnerToneClasses.length]!;
 }
 
-function buildIncomeDrafts(users: User[], incomes: Income[]): Record<string, IncomeDraft[]> {
-  const nextDrafts: Record<string, IncomeDraft[]> = Object.fromEntries(
+function buildIncomeDrafts(users: User[], incomes: Income[]): Record<string, SavedIncomeDraft[]> {
+  const nextDrafts: Record<string, SavedIncomeDraft[]> = Object.fromEntries(
     users.map((user) => [user.id, []]),
   );
 
@@ -141,36 +150,6 @@ function buildIncomeDrafts(users: User[], incomes: Income[]): Record<string, Inc
   }
 
   return nextDrafts;
-}
-
-function mergeExchangeRatesFromIncomes(
-  previousRates: ExchangeRate[],
-  incomes: Income[],
-  month: string,
-): ExchangeRate[] {
-  const nextRates = [...previousRates];
-
-  for (const income of incomes) {
-    if (income.currencyCode === 'ARS') {
-      continue;
-    }
-
-    const existingIndex = nextRates.findIndex((rate) => rate.currencyCode === income.currencyCode);
-    const nextRate: ExchangeRate = {
-      id: existingIndex >= 0 ? nextRates[existingIndex]!.id : `local-${income.currencyCode}`,
-      currencyCode: income.currencyCode,
-      month,
-      rateToArs: income.fxRateUsed,
-    };
-
-    if (existingIndex >= 0) {
-      nextRates[existingIndex] = nextRate;
-    } else {
-      nextRates.push(nextRate);
-    }
-  }
-
-  return nextRates;
 }
 
 function ConfirmationDialog({
@@ -236,8 +215,8 @@ export function IncomesClient({
   const shared = t(locale).common;
   const [users, setUsers] = useState<User[]>(initialUsers);
   const [exchangeRates, setExchangeRates] = useState<ExchangeRate[]>(initialExchangeRates);
-  const [incomeDraftsByUser, setIncomeDraftsByUser] = useState<Record<string, IncomeDraft[]>>(() =>
-    buildIncomeDrafts(initialUsers, initialIncomes),
+  const [incomeDraftsByUser, setIncomeDraftsByUser] = useState<Record<string, SavedIncomeDraft[]>>(
+    () => buildIncomeDrafts(initialUsers, initialIncomes),
   );
   const [editor, setEditor] = useState<ActiveIncomeEditor | null>(null);
   const [pendingIncomeRemoval, setPendingIncomeRemoval] = useState<PendingIncomeRemoval | null>(
@@ -349,113 +328,111 @@ export function IncomesClient({
     setMessage(null);
     setEditor({
       draft: { amount: '', currencyCode: 'ARS', description: '', fxRate: '1' },
-      index: null,
+      incomeId: null,
       userId,
     });
   };
 
-  const openEditIncome = (userId: string, index: number) => {
-    const draft = incomeDraftsByUser[userId]?.[index];
-    if (!draft) {
-      return;
-    }
+  const openEditIncome = (userId: string, draft: SavedIncomeDraft) => {
     setOpenIncomeActionKey(null);
     setError(null);
     setMessage(null);
-    setEditor({ draft: { ...draft }, index, userId });
+    setEditor({ draft: { ...draft }, incomeId: draft.id, userId });
   };
 
-  const buildPayload = (user: User, rows: IncomeDraft[]) => {
-    const entries: Array<{
-      description: string;
-      amount: number;
-      currencyCode: string;
-      fxRate?: number;
-    }> = [];
-
-    for (const row of rows) {
-      const description = row.description.trim();
-      if (!description) {
-        return { error: copy.descriptionRequired(user.name), entries: null };
-      }
-      if (!row.amount.trim()) {
-        return { error: copy.amountRequired(user.name), entries: null };
-      }
-
-      const amount = Number(row.amount);
-      if (!Number.isFinite(amount)) {
-        return { error: copy.amountInvalid(user.name), entries: null };
-      }
-
-      const fxRate =
-        row.currencyCode === 'ARS' || !row.fxRate.trim() ? undefined : Number(row.fxRate);
-      if (
-        row.currencyCode !== 'ARS' &&
-        (fxRate === undefined || !Number.isFinite(fxRate) || fxRate <= 0)
-      ) {
-        return { error: copy.fxRateInvalid(user.name), entries: null };
-      }
-
-      entries.push({
-        amount,
-        currencyCode: row.currencyCode,
-        description,
-        ...(fxRate === undefined ? {} : { fxRate }),
-      });
+  const buildEntry = (
+    user: User,
+    draft: IncomeDraft,
+  ): { error: string; entry: null } | { error: null; entry: IncomeEntryInput } => {
+    const description = draft.description.trim();
+    if (!description) {
+      return { error: copy.descriptionRequired(user.name), entry: null };
+    }
+    if (!draft.amount.trim()) {
+      return { error: copy.amountRequired(user.name), entry: null };
     }
 
-    return { error: null, entries };
+    const amount = Number(draft.amount);
+    if (!Number.isFinite(amount)) {
+      return { error: copy.amountInvalid(user.name), entry: null };
+    }
+
+    const { currencyCode } = draft;
+    if (currencyCode === 'ARS') {
+      return { error: null, entry: { amount, currencyCode, description } };
+    }
+    const fxRate = draft.fxRate.trim() ? Number(draft.fxRate) : NaN;
+    if (!Number.isFinite(fxRate) || fxRate <= 0) {
+      return { error: copy.fxRateInvalid(user.name), entry: null };
+    }
+    return { error: null, entry: { amount, currencyCode, description, fxRate } };
   };
 
-  const persistUserRows = async (
+  const reloadMonth = async () => {
+    const [incomes, rates] = await Promise.all([getIncomes(month), getExchangeRates(month)]);
+    setIncomeDraftsByUser(buildIncomeDrafts(users, incomes));
+    setExchangeRates(rates);
+  };
+
+  /**
+   * Saves one entry and reloads the month, because someone else may have added or
+   * removed others since the page was opened.
+   */
+  const saveChange = async (
     userId: string,
-    rows: IncomeDraft[],
+    change: () => Promise<unknown>,
     successMessage: string,
-  ): Promise<boolean> => {
-    const user = users.find((candidate) => candidate.id === userId);
-    if (!user) {
-      return false;
-    }
-
-    const payload = buildPayload(user, rows);
-    if (!payload.entries) {
-      setError(payload.error);
-      return false;
-    }
-
+  ) => {
     try {
       setSavingUserId(userId);
       setError(null);
       setMessage(null);
-      const savedIncomes = await replaceIncomesForUser({ month, userId, entries: payload.entries });
-      const savedRows = buildIncomeDrafts([user], savedIncomes)[userId] ?? [];
-      setIncomeDraftsByUser((previous) => ({ ...previous, [userId]: savedRows }));
-      setExchangeRates((previous) => mergeExchangeRatesFromIncomes(previous, savedIncomes, month));
+      let changeError: unknown = null;
+      try {
+        await change();
+      } catch (caught) {
+        changeError = caught;
+      }
+
+      try {
+        await reloadMonth();
+      } catch {
+        if (!changeError) {
+          setError(copy.savedRefreshFailed);
+        }
+      }
+
+      if (changeError) {
+        setError(changeError instanceof Error ? changeError.message : copy.saveFailed);
+        return;
+      }
       setEditor(null);
       setMessage(successMessage);
-      return true;
-    } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : copy.saveFailed);
-      return false;
     } finally {
       setSavingUserId(null);
     }
   };
 
   const saveEditor = async () => {
-    if (!editor) {
+    const user = users.find((candidate) => candidate.id === editor?.userId);
+    if (!editor || !user) {
       return;
     }
 
-    const currentRows = incomeDraftsByUser[editor.userId] ?? [];
-    const nextRows =
-      editor.index === null
-        ? [...currentRows, editor.draft]
-        : currentRows.map((row, index) => (index === editor.index ? editor.draft : row));
-    await persistUserRows(
-      editor.userId,
-      nextRows,
-      editor.index === null ? copy.incomeSaved : copy.incomeUpdated,
+    const { entry, error: entryError } = buildEntry(user, editor.draft);
+    if (!entry) {
+      setError(entryError);
+      return;
+    }
+
+    const { incomeId } = editor;
+    await saveChange(
+      user.id,
+      () =>
+        incomeId === null
+          ? createIncome({ ...entry, month, userId: user.id })
+          : updateIncome(incomeId, entry),
+      incomeId === null ? copy.incomeSaved : copy.incomeUpdated,
     );
   };
 
@@ -464,61 +441,55 @@ export function IncomesClient({
       return;
     }
 
-    const rows = incomeDraftsByUser[pendingIncomeRemoval.userId] ?? [];
-    const nextRows = rows.filter((_, index) => index !== pendingIncomeRemoval.index);
-    const removed = await persistUserRows(
-      pendingIncomeRemoval.userId,
-      nextRows,
-      copy.incomeRemoved,
-    );
-    if (removed) {
-      setPendingIncomeRemoval(null);
-    }
+    const { incomeId, userId } = pendingIncomeRemoval;
+    await saveChange(userId, () => deleteIncome(incomeId), copy.incomeRemoved);
+    setPendingIncomeRemoval(null);
   };
 
   const copyFromPreviousMonth = async () => {
-    if (Object.values(incomeDraftsByUser).some((rows) => rows.length > 0)) {
-      const shouldOverwrite = window.confirm(
-        copy.overwriteConfirm(formatMonth(previousMonth, locale)),
-      );
-      if (!shouldOverwrite) {
-        return;
-      }
-    }
-
     try {
       setCopyingPrevious(true);
       setError(null);
       setMessage(null);
       setEditor(null);
-      const previousIncomes = await getIncomes(previousMonth);
+      const [previousIncomes, currentIncomes, currentRates] = await Promise.all([
+        getIncomes(previousMonth),
+        getIncomes(month),
+        getExchangeRates(month),
+      ]);
+      setIncomeDraftsByUser(buildIncomeDrafts(users, currentIncomes));
+      setExchangeRates(currentRates);
       if (previousIncomes.length === 0) {
         setMessage(copy.noPreviousIncomes(formatMonth(previousMonth, locale)));
         return;
       }
+      if (
+        currentIncomes.length > 0 &&
+        !window.confirm(copy.overwriteConfirm(formatMonth(previousMonth, locale)))
+      ) {
+        return;
+      }
 
-      const previousDrafts = buildIncomeDrafts(users, previousIncomes);
-      const payloads = users.map((user) => {
-        const payload = buildPayload(user, previousDrafts[user.id] ?? []);
-        if (!payload.entries) {
-          throw new Error(payload.error ?? copy.saveFailed);
-        }
-        return replaceIncomesForUser({ month, userId: user.id, entries: payload.entries });
-      });
-      const savedByUser = await Promise.all(payloads);
-      const savedIncomes = savedByUser.flat();
-      setIncomeDraftsByUser(buildIncomeDrafts(users, savedIncomes));
-      setExchangeRates((previous) => mergeExchangeRatesFromIncomes(previous, savedIncomes, month));
+      for (const user of users) {
+        await replaceIncomesForUser({
+          month,
+          userId: user.id,
+          entries: buildCopiedIncomes(
+            previousIncomes.filter((income) => income.userId === user.id),
+            currentRates,
+          ),
+        });
+      }
       setMessage(
         copy.previousApplied(
           formatMonth(previousMonth, locale, false),
           formatMonth(month, locale, false),
         ),
       );
+      await reloadMonth().catch(() => setError(copy.savedRefreshFailed));
     } catch (copyError) {
       try {
-        const currentIncomes = await getIncomes(month);
-        setIncomeDraftsByUser(buildIncomeDrafts(users, currentIncomes));
+        await reloadMonth();
       } catch {
         // Keep the last confirmed local state if reconciliation is unavailable.
       }
@@ -573,8 +544,8 @@ export function IncomesClient({
 
         <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
           <div>
-            <h2 className="text-xl font-bold text-ink-strong">{copy.incomeByPartner}</h2>
-            <p className="mt-1 text-sm text-ink-muted">{copy.incomeByPartnerHelp}</p>
+            <h2 className="text-xl font-bold text-ink-strong">{copy.incomeByPerson}</h2>
+            <p className="mt-1 text-sm text-ink-muted">{copy.incomeByPersonHelp}</p>
           </div>
           <button
             className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
@@ -679,12 +650,12 @@ export function IncomesClient({
                 <div>
                   {rows.map((row, index) => {
                     const amountArs = parseIncomeAmountToArs(row);
-                    const actionKey = `${user.id}-${row.id ?? index}`;
+                    const actionKey = `${user.id}-${row.id}`;
                     const isActionOpen = openIncomeActionKey === actionKey;
                     const isNegative = Number(row.amount) < 0;
                     return (
                       <div
-                        key={row.id ?? `${user.id}-${index}`}
+                        key={row.id}
                         className={`grid min-h-[68px] grid-cols-[minmax(0,1fr)_auto_44px] items-center gap-3 border-t border-slate-100 px-4 py-3 md:px-5 ${
                           isNegative ? 'bg-rose-50/45' : ''
                         }`}
@@ -726,11 +697,11 @@ export function IncomesClient({
                           onDelete={() =>
                             setPendingIncomeRemoval({
                               description: row.description || copy.rowFallbackLabel(index + 1),
-                              index,
+                              incomeId: row.id,
                               userId: user.id,
                             })
                           }
-                          onEdit={() => openEditIncome(user.id, index)}
+                          onEdit={() => openEditIncome(user.id, row)}
                           onOpenChange={(nextOpen) =>
                             setOpenIncomeActionKey(nextOpen ? actionKey : null)
                           }
@@ -742,26 +713,28 @@ export function IncomesClient({
 
                 {activeEditor ? (
                   <IncomeEntryForm
-                    key={`${activeEditor.userId}-${activeEditor.index ?? 'new'}`}
+                    key={`${activeEditor.userId}-${activeEditor.incomeId ?? 'new'}`}
                     busy={busy}
                     copy={copy}
                     draft={activeEditor.draft}
                     exchangeRates={exchangeRates}
-                    isEditing={activeEditor.index !== null}
+                    isEditing={activeEditor.incomeId !== null}
                     locale={locale}
                     onCancel={() => setEditor(null)}
                     onChange={(draft) =>
                       setEditor((current) => (current ? { ...current, draft } : current))
                     }
                     onRemove={
-                      activeEditor.index === null
+                      activeEditor.incomeId === null
                         ? undefined
                         : () =>
                             setPendingIncomeRemoval({
                               description:
                                 activeEditor.draft.description ||
-                                copy.rowFallbackLabel(activeEditor.index! + 1),
-                              index: activeEditor.index!,
+                                copy.rowFallbackLabel(
+                                  rows.findIndex((row) => row.id === activeEditor.incomeId) + 1,
+                                ),
+                              incomeId: activeEditor.incomeId!,
                               userId: user.id,
                             })
                     }

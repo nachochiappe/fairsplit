@@ -18,12 +18,13 @@ import {
   withSessionRecovery,
 } from '../../lib/server-api';
 import { DEFAULT_MAX_ROWS_PER_SECTION, getSectionFetchBatchSize } from './pagination';
+import { resolveMonthParam } from '../../lib/month';
 import { SESSION_COOKIE } from '../../lib/session';
 import { verifySessionCookieToken } from '../../lib/session-server';
 import { resolveLocaleForUser, t } from '../../lib/i18n';
 
 interface ExpensesPageProps {
-  searchParams?: Promise<{ month?: string }>;
+  searchParams?: Promise<{ month?: string | string[] }>;
 }
 
 const SERVER_READ_INIT = { cache: 'no-store' } as const;
@@ -50,7 +51,7 @@ export default function ExpensesPage(props: ExpensesPageProps) {
 
 async function ExpensesPageContent({ searchParams }: ExpensesPageProps) {
   const resolvedSearchParams = await searchParams;
-  const month = resolvedSearchParams?.month ?? new Date().toISOString().slice(0, 7);
+  const month = resolveMonthParam(resolvedSearchParams?.month);
   const {
     categories,
     currentUserId,

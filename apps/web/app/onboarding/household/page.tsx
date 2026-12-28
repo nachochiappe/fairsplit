@@ -1,8 +1,13 @@
 'use client';
 
-import { FormEvent, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { joinHouseholdWithCode, skipHouseholdSetup } from '../../../lib/api';
+import {
+  ApiError,
+  joinHouseholdWithCode,
+  refreshSession,
+  skipHouseholdSetup,
+} from '../../../lib/api';
 import { TitleMark } from '../../../components/TitleMark';
 
 /**
@@ -21,6 +26,26 @@ export default function HouseholdOnboardingPage() {
 
   const isBusy = isJoining || isCreating;
 
+  /** Leaves when setup was completed on another device, which this session cannot know. */
+  const leaveIfSetUp = useCallback(async (): Promise<boolean> => {
+    try {
+      const { needsHouseholdSetup } = await refreshSession();
+      if (!needsHouseholdSetup) {
+        router.replace('/dashboard');
+      }
+      return !needsHouseholdSetup;
+    } catch {
+      return false;
+    }
+  }, [router]);
+
+  useEffect(() => {
+    void leaveIfSetUp();
+  }, [leaveIfSetUp]);
+
+  const isAlreadySetUp = async (requestError: unknown): Promise<boolean> =>
+    requestError instanceof ApiError && requestError.status === 409 && (await leaveIfSetUp());
+
   const handleJoin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const normalizedCode = code.trim();
@@ -35,6 +60,9 @@ export default function HouseholdOnboardingPage() {
       await joinHouseholdWithCode(normalizedCode);
       router.replace('/dashboard');
     } catch (joinError) {
+      if (await isAlreadySetUp(joinError)) {
+        return;
+      }
       setError(joinError instanceof Error ? joinError.message : 'Failed to join household.');
     } finally {
       setIsJoining(false);
@@ -48,6 +76,9 @@ export default function HouseholdOnboardingPage() {
       await skipHouseholdSetup();
       router.replace('/dashboard');
     } catch (createError) {
+      if (await isAlreadySetUp(createError)) {
+        return;
+      }
       setError(createError instanceof Error ? createError.message : 'Failed to create household.');
     } finally {
       setIsCreating(false);
@@ -63,7 +94,7 @@ export default function HouseholdOnboardingPage() {
             <p className="text-xs font-bold uppercase tracking-[0.18em] text-brand-700">Fairsplit Setup</p>
             <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900">Set up your household</h1>
             <p className="mt-2 text-sm text-slate-600">
-              A household is where you and your partner share expenses.
+              A household is where you share expenses with the people you live with.
             </p>
           </div>
         </div>

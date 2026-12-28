@@ -36,7 +36,7 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return result === 0;
 }
 
-function getSessionSecret(): string {
+export function getSessionSecret(): string {
   const configured = process.env.FAIRSPLIT_SESSION_SECRET;
   if (!isSecureSessionSecret(configured, { allowTestSecret: process.env.NODE_ENV === 'test' })) {
     throw new Error(SESSION_SECRET_CONFIGURATION_ERROR);

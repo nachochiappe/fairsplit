@@ -1,4 +1,5 @@
 import { TEST_SESSION_SECRET } from '@fairsplit/shared';
+import { Test } from 'supertest';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const appDatabaseUrl = process.env.DATABASE_URL;
@@ -31,3 +32,17 @@ delete process.env.SUPABASE_ANON_KEY;
 delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 delete process.env.SUPABASE_PUBLISHABLE_KEY;
 delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+// Supertest opens a server per request on every interface but connects to 127.0.0.1,
+// where the port it was given may already belong to another program, which then answers
+// instead of the API. Bound to 127.0.0.1, the port is known to be free there.
+// `listen` with a host is asynchronous and supertest needs the port at once, hence the
+// synchronous call underneath it.
+const { serverAddress } = Test.prototype;
+Test.prototype.serverAddress = function (server, path) {
+  if (!server.address()) {
+    server._listen2('127.0.0.1', 0, 4, 511);
+    this._server = server;
+  }
+  return serverAddress.call(this, server, path);
+};

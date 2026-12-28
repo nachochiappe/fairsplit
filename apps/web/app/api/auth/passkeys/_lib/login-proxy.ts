@@ -1,6 +1,7 @@
 import { appendRequestId, getOrCreateRequestId, withRequestId } from '../../../../../lib/request-id';
 import { webLogger } from '../../../../../lib/server-logger';
 import { isSameOrigin } from '../../../_lib/auth-cookies';
+import { withClientAddress } from '../../../_lib/client-address';
 import { forwardApiResponse } from '../../../_lib/proxy-response';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api';
@@ -30,7 +31,10 @@ export async function proxyPasskeyLoginStep(request: Request, upstreamPath: stri
   try {
     upstreamResponse = await fetch(`${API_BASE_URL}${upstreamPath}`, {
       method: 'POST',
-      headers: withRequestId({ 'Content-Type': 'application/json' }, requestId),
+      headers: withClientAddress(
+        withRequestId({ 'Content-Type': 'application/json' }, requestId),
+        request,
+      ),
       body: await request.text(),
       cache: 'no-store',
     });

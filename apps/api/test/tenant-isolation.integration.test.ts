@@ -178,7 +178,7 @@ describe('tenant isolation', () => {
     expect(otherProfileResponse.body.error).toBe('You can only access your own profile.');
   });
 
-  it('does not generate installment rows for another household on read', async () => {
+  it('does not generate installment rows for another household', async () => {
     const createResponse = await request(app)
       .post('/api/expenses')
       .set('x-fairsplit-session', otherSessionToken)
@@ -199,14 +199,22 @@ describe('tenant isolation', () => {
     expect(createResponse.status).toBe(201);
     const seriesId = createResponse.body.installment.seriesId as string;
 
-    const beforeCount = await prisma.expense.count({
-      where: {
-        householdId: otherHouseholdId,
-        installmentSeriesId: seriesId,
-        month: monthB,
-      },
+    // The other household's series is stored whole. Cut it back to its first row, the
+    // way series were stored while months were still generated on demand, so that
+    // there is something left to generate.
+    await prisma.expense.deleteMany({
+      where: { installmentSeriesId: seriesId, month: { not: monthA } },
     });
-    expect(beforeCount).toBe(0);
+    await prisma.expense.updateMany({
+      where: { installmentSeriesId: seriesId },
+      data: { installmentSource: 'manual' },
+    });
+
+    const materializeResponse = await request(app)
+      .post('/api/expenses/materialize')
+      .set('x-fairsplit-session', requesterSessionToken)
+      .send({ month: monthB });
+    expect(materializeResponse.status).toBe(200);
 
     const response = await request(app)
       .get('/api/expenses')
@@ -228,6 +236,38 @@ describe('tenant isolation', () => {
       },
     });
     expect(afterCount).toBe(0);
+  });
+
+  it('does not expose or change an installment schedule of another household on read', async () => {
+    const createResponse = await request(app)
+      .post('/api/expenses')
+      .set('x-fairsplit-session', otherSessionToken)
+      .send({
+        month: monthA,
+        date: `${monthA}-10`,
+        description: 'Other household installment',
+        categoryId: otherCategoryId,
+        paidByUserId: otherUserId,
+        installment: {
+          enabled: true,
+          count: 3,
+          entryMode: 'perInstallment',
+          perInstallmentAmount: 20,
+        },
+      });
+    expect(createResponse.status).toBe(201);
+    const where = { installmentSeriesId: createResponse.body.installment.seriesId as string };
+    const before = await prisma.expense.findMany({ where, orderBy: { month: 'asc' } });
+    expect(before).toHaveLength(3);
+
+    const response = await request(app)
+      .get('/api/expenses')
+      .set('x-fairsplit-session', requesterSessionToken)
+      .query({ month: monthB });
+
+    expect(response.status).toBe(200);
+    expect(response.body.expenses).toEqual([]);
+    expect(await prisma.expense.findMany({ where, orderBy: { month: 'asc' } })).toEqual(before);
   });
 
   it('does not reuse another household monthly FX rate', async () => {

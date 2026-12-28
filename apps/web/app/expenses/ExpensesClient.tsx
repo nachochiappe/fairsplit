@@ -11,6 +11,7 @@ import { formatMoney } from '../../lib/currency';
 import { localeTags, t, type Translation } from '../../lib/i18n';
 import {
   DEFAULT_MAX_ROWS_PER_SECTION,
+  getRequiredRowCount,
   getSectionFetchBatchSize,
   PREFETCH_AHEAD_PAGES,
   SECTION_CACHE_TTL_MS,
@@ -39,6 +40,7 @@ import {
   ExpenseFilterState,
   ExpenseScreenSnapshot,
   ExpenseSectionKey,
+  mergeLoadedExpenses,
   mergeUniqueExpenses,
   patchExpense,
   removeExpenseById,
@@ -54,13 +56,15 @@ import {
 } from './expense-styles';
 import { ExpenseComposerFields, type ExpenseComposerSubmitState } from './ExpenseComposerFields';
 import {
+  buildExpenseUpdate,
   createExpenseFormDefaults,
   dateInputValueToMonth,
   expenseSchema,
   ExpenseForm,
   getTodayDateInputValue,
   resolveExpenseMonth,
-  toSupportedCurrencyCode,
+  toExpenseFormValues,
+  toInstallmentInput,
 } from './expense-form';
 import { ConfirmationDialog } from './ConfirmationDialog';
 import { ScopeDialog } from './ScopeDialog';
@@ -295,7 +299,8 @@ export function ExpensesClient({
   );
   const [subtotalTotals, setSubtotalTotals] =
     useState<ExpenseListResponse['totals']>(initialTotals);
-  const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const editingExpenseId = editingExpense?.id ?? null;
   const [scopeDialog, setScopeDialog] = useState<ScopeDialogState | null>(null);
   const [confirmationDialog, setConfirmationDialog] = useState<ConfirmationDialogState | null>(
     null,
@@ -337,7 +342,11 @@ export function ExpensesClient({
   const [sectionLoading, setSectionLoading] = useState<Record<ExpenseSectionKey, boolean>>(
     makeSectionLoadingMap(false),
   );
+  // These refs are written together with their state and hold the latest value, which
+  // the state may still be waiting to render.
   const expensesRef = useRef(expenses);
+  /** Rows taken off the list since it was last replaced. A load may still return them. */
+  const removedExpenseIdsRef = useRef(new Set<string>());
   const submissionToastTimeoutRef = useRef<number | null>(null);
   const composerSubmitResetTimeoutRef = useRef<number | null>(null);
   const warningsRef = useRef(warnings);
@@ -499,6 +508,13 @@ export function ExpensesClient({
       ),
     [activeCategories],
   );
+  const composerCategories = useMemo(() => {
+    // An expense may stay in a category that was archived after it was entered.
+    const archived = categories.find(
+      (category) => category.archivedAt !== null && category.id === editingExpense?.categoryId,
+    );
+    return archived ? [...sortedActiveCategories, archived] : sortedActiveCategories;
+  }, [categories, editingExpense, sortedActiveCategories]);
   const hasActiveFilters = useMemo(
     () => Boolean(searchQuery.trim()) || selectedCategoryId !== 'all',
     [searchQuery, selectedCategoryId],
@@ -710,6 +726,16 @@ export function ExpensesClient({
     });
   }, []);
 
+  /** Unlike a change to some rows, this makes what is still loading for the old list useless. */
+  const replaceExpenseScreen = useCallback(
+    (snapshot: ExpenseScreenSnapshot) => {
+      applyExpenseScreenSnapshot(snapshot);
+      removedExpenseIdsRef.current = new Set();
+      invalidateSectionChunkState();
+    },
+    [applyExpenseScreenSnapshot, invalidateSectionChunkState],
+  );
+
   const captureExpenseScreenSnapshot = useCallback(
     () =>
       createExpenseScreenSnapshot({
@@ -765,6 +791,12 @@ export function ExpensesClient({
         exchangeRates: options.exchangeRates ?? previousSnapshot.exchangeRates,
       };
 
+      const keptIds = new Set(options.expenses.map((expense) => expense.id));
+      for (const { id } of previousAffected) {
+        if (!keptIds.has(id)) {
+          removedExpenseIdsRef.current.add(id);
+        }
+      }
       applyExpenseScreenSnapshot(nextSnapshot);
       return nextSnapshot;
     },
@@ -829,12 +861,7 @@ export function ExpensesClient({
             options.amount ??
             Number(existingExpense?.amountOriginal ?? 0))
           : (options.amount ?? Number(existingExpense?.amountOriginal ?? 0));
-      const totalAmount =
-        payload?.enabled && entryMode === 'total'
-          ? payload.totalAmount
-          : existingInstallment?.source === 'manual' && existingInstallment.total > 0
-            ? undefined
-            : undefined;
+      const totalAmount = entryMode === 'total' ? payload?.totalAmount : undefined;
 
       const schedule = computeInstallmentAmounts({
         count: nextTotal,
@@ -856,6 +883,11 @@ export function ExpensesClient({
           total: nextTotal,
           isGenerated: existingInstallment?.isGenerated ?? false,
           source: existingInstallment?.source ?? 'manual',
+          originalTotalAmount: payload?.enabled
+            ? entryMode === 'total'
+              ? schedule.totalAmount
+              : null
+            : (existingInstallment?.originalTotalAmount ?? null),
         },
       };
     },
@@ -1013,7 +1045,7 @@ export function ExpensesClient({
   const openMobileComposer = useCallback(() => {
     clearComposerSubmitReset();
     setComposerSubmitState('idle');
-    setEditingExpenseId(null);
+    setEditingExpense(null);
     resetForm(sortedActiveCategories[0]?.id ?? '');
     revealMobileComposer();
   }, [clearComposerSubmitReset, resetForm, revealMobileComposer, sortedActiveCategories]);
@@ -1031,7 +1063,7 @@ export function ExpensesClient({
       : configuredCloseDuration || MODAL_CLOSE_DURATION_MS;
 
     mobileComposerCloseTimeoutRef.current = window.setTimeout(() => {
-      setEditingExpenseId(null);
+      setEditingExpense(null);
       resetForm(sortedActiveCategories[0]?.id ?? '');
       setMobileComposerMotionState('closed');
       mobileComposerCloseTimeoutRef.current = null;
@@ -1042,7 +1074,7 @@ export function ExpensesClient({
     clearComposerSubmitReset();
     setComposerSubmitState('idle');
     cancelMobileComposerMotion();
-    setEditingExpenseId(null);
+    setEditingExpense(null);
     resetForm(sortedActiveCategories[0]?.id ?? '');
     setMobileComposerMotionState('closed');
   }, [cancelMobileComposerMotion, clearComposerSubmitReset, resetForm, sortedActiveCategories]);
@@ -1051,7 +1083,7 @@ export function ExpensesClient({
     (options?: { closeMobile?: boolean }) => {
       clearComposerSubmitReset();
       setComposerSubmitState('idle');
-      setEditingExpenseId(null);
+      setEditingExpense(null);
       resetForm(sortedActiveCategories[0]?.id ?? '');
       if (options?.closeMobile ?? true) {
         cancelMobileComposerMotion();
@@ -1192,7 +1224,7 @@ export function ExpensesClient({
           return;
         }
 
-        applyExpenseScreenSnapshot({
+        replaceExpenseScreen({
           expenses: mergedExpenses,
           warnings: nextWarnings,
           sectionPagination: paginationBySection,
@@ -1201,7 +1233,6 @@ export function ExpensesClient({
           exchangeRates: rates ?? exchangeRatesRef.current,
         });
         sectionCacheFetchedAtRef.current = makeSectionTimestampMap(Date.now());
-        invalidateSectionChunkState();
       } finally {
         if (showSectionLoading) {
           endSectionLoading(allSectionKeys);
@@ -1209,13 +1240,12 @@ export function ExpensesClient({
       }
     },
     [
-      applyExpenseScreenSnapshot,
       beginSectionLoading,
       copy.noIncomeWarning,
       copy.settlementLoadFailed,
       endSectionLoading,
-      invalidateSectionChunkState,
       month,
+      replaceExpenseScreen,
     ],
   );
 
@@ -1244,7 +1274,7 @@ export function ExpensesClient({
   useEffect(() => {
     setUsers(initialUsers);
     setCategories(initialCategories);
-    applyExpenseScreenSnapshot({
+    replaceExpenseScreen({
       expenses: initialExpenses,
       warnings: initialWarnings,
       sectionPagination: initialSectionPagination,
@@ -1255,7 +1285,6 @@ export function ExpensesClient({
     setError(null);
     resetSectionPages();
     sectionCacheFetchedAtRef.current = makeSectionTimestampMap(Date.now());
-    invalidateSectionChunkState();
     resetForm(initialCategories.find((c) => c.archivedAt === null)?.id ?? '');
   }, [
     initialCategories,
@@ -1266,8 +1295,7 @@ export function ExpensesClient({
     initialTotals,
     initialUsers,
     initialWarnings,
-    applyExpenseScreenSnapshot,
-    invalidateSectionChunkState,
+    replaceExpenseScreen,
     resetForm,
     resetSectionPages,
   ]);
@@ -1324,6 +1352,7 @@ export function ExpensesClient({
           includeTotals: true,
         });
         if (!cancelled) {
+          subtotalTotalsRef.current = totalsResult.totals;
           setSubtotalTotals(totalsResult.totals);
         }
       } catch {
@@ -1367,22 +1396,6 @@ export function ExpensesClient({
     }));
   }, [fixedExpenses.length, oneTimeExpenses.length, installmentExpenses.length, maxRowsPerSection]);
 
-  useEffect(() => {
-    expensesRef.current = expenses;
-    warningsRef.current = warnings;
-    sectionPaginationRef.current = sectionPagination;
-    exchangeRatesRef.current = exchangeRates;
-    subtotalTotalsRef.current = subtotalTotals;
-    totalCombinedExpensesArsRef.current = totalCombinedExpensesArs;
-  }, [
-    exchangeRates,
-    expenses,
-    sectionPagination,
-    subtotalTotals,
-    totalCombinedExpensesArs,
-    warnings,
-  ]);
-
   const rowsForSection = useCallback((sectionKey: ExpenseSectionKey, list: Expense[]) => {
     if (sectionKey === 'fixed') {
       return list.filter((expense) => expense.fixed.enabled);
@@ -1395,7 +1408,13 @@ export function ExpensesClient({
 
   const ensureRowsForSection = useCallback(
     async (sectionKey: ExpenseSectionKey, targetPage: number) => {
-      if (targetPage <= 1) {
+      const requiredRows = getRequiredRowCount({
+        sortField,
+        sortDirection,
+        targetPage,
+        maxRowsPerSection,
+      });
+      if (targetPage <= 1 && Number.isFinite(requiredRows)) {
         return;
       }
 
@@ -1404,17 +1423,21 @@ export function ExpensesClient({
         await existingFetch;
       }
 
+      // Swapped for a new one when the list is replaced or its filters or order change.
+      // What was loading by then continues rows that may be gone, so it is dropped.
+      const loadsForList = sectionFetchInFlightRef.current;
       const run = async () => {
         beginSectionLoading([sectionKey]);
         try {
-          let loadedExpenses = expensesRef.current;
+          let loadedExpenses: Expense[] = [];
+          const mergeLoaded = () =>
+            mergeLoadedExpenses(expensesRef.current, loadedExpenses, removedExpenseIdsRef.current);
           let paginationForSection = sectionPaginationRef.current[sectionKey];
-          const requiredRows = targetPage * maxRowsPerSection;
           const type = sectionTypeMap[sectionKey];
-          let latestWarnings = warningsRef.current;
+          let loadedWarnings: string[] = [];
 
           while (
-            rowsForSection(sectionKey, applyClientControls(loadedExpenses)).length < requiredRows &&
+            rowsForSection(sectionKey, applyClientControls(mergeLoaded())).length < requiredRows &&
             paginationForSection.hasMore &&
             paginationForSection.nextCursor
           ) {
@@ -1426,27 +1449,33 @@ export function ExpensesClient({
               cursor: paginationForSection.nextCursor,
               includeCount: false,
             });
-            loadedExpenses = mergeUniqueExpenses([...loadedExpenses, ...page.expenses]);
-            latestWarnings = Array.from(new Set([...latestWarnings, ...page.warnings]));
+            if (sectionFetchInFlightRef.current !== loadsForList) {
+              return;
+            }
+            loadedExpenses = [...loadedExpenses, ...page.expenses];
+            loadedWarnings = [...loadedWarnings, ...page.warnings];
             paginationForSection = {
               nextCursor: page.pagination?.nextCursor ?? null,
               hasMore: page.pagination?.hasMore ?? false,
-              totalCount: page.pagination?.totalCount ?? paginationForSection.totalCount,
+              totalCount:
+                page.pagination?.totalCount ?? sectionPaginationRef.current[sectionKey].totalCount,
             };
             sectionCacheFetchedAtRef.current[sectionKey] = Date.now();
           }
 
-          if (loadedExpenses !== expensesRef.current) {
-            setExpenses(loadedExpenses);
-            expensesRef.current = loadedExpenses;
+          if (loadedExpenses.length > 0) {
+            expensesRef.current = mergeLoaded();
+            setExpenses(expensesRef.current);
           }
-          setWarnings(latestWarnings);
-          warningsRef.current = latestWarnings;
-          setSectionPagination((previous) => ({ ...previous, [sectionKey]: paginationForSection }));
+          if (loadedWarnings.length > 0) {
+            warningsRef.current = Array.from(new Set([...warningsRef.current, ...loadedWarnings]));
+            setWarnings(warningsRef.current);
+          }
           sectionPaginationRef.current = {
             ...sectionPaginationRef.current,
             [sectionKey]: paginationForSection,
           };
+          setSectionPagination(sectionPaginationRef.current);
         } finally {
           endSectionLoading([sectionKey]);
         }
@@ -1462,6 +1491,8 @@ export function ExpensesClient({
     },
     [
       maxRowsPerSection,
+      sortField,
+      sortDirection,
       applyClientControls,
       rowsForSection,
       month,
@@ -1494,44 +1525,6 @@ export function ExpensesClient({
     [],
   );
 
-  const buildUpdatePayload = useCallback(
-    (values: ExpenseForm, scope?: ApplyScope) => {
-      const applyToFuture =
-        values.fixedEnabled && !values.installmentEnabled ? values.applyToFuture : false;
-      const payload: Parameters<typeof updateExpense>[1] = {
-        month: resolveExpenseMonth({
-          selectedMonth: month,
-          date: values.date,
-          nextMonthExpense: values.nextMonthExpense,
-        }),
-        date: values.date,
-        description: values.description,
-        categoryId: values.categoryId,
-        currencyCode: values.currencyCode,
-        fxRate: values.fxRate,
-        paidByUserId: values.paidByUserId,
-        applyScope: scope,
-        applyToFuture,
-      };
-
-      if (!values.installmentEnabled) {
-        payload.amount = values.amount ?? 0;
-      } else {
-        payload.installment = {
-          enabled: true,
-          count: values.installmentCount,
-          entryMode: values.installmentEntryMode,
-          perInstallmentAmount:
-            values.installmentEntryMode === 'perInstallment' ? values.amount : undefined,
-          totalAmount: values.installmentEntryMode === 'total' ? values.totalAmount : undefined,
-        };
-      }
-
-      return payload;
-    },
-    [month],
-  );
-
   const buildCreatePayload = useCallback(
     (values: ExpenseForm) => {
       const issuedMonth = resolveExpenseMonth({
@@ -1549,16 +1542,7 @@ export function ExpensesClient({
         fxRate: values.fxRate,
         paidByUserId: values.paidByUserId,
         fixed: { enabled: values.fixedEnabled },
-        installment: values.installmentEnabled
-          ? {
-              enabled: true,
-              count: values.installmentCount,
-              entryMode: values.installmentEntryMode,
-              perInstallmentAmount:
-                values.installmentEntryMode === 'perInstallment' ? values.amount : undefined,
-              totalAmount: values.installmentEntryMode === 'total' ? values.totalAmount : undefined,
-            }
-          : undefined,
+        installment: values.installmentEnabled ? toInstallmentInput(values) : undefined,
       };
     },
     [month],
@@ -1605,7 +1589,9 @@ export function ExpensesClient({
           return false;
         }
 
-        applyExpenseScreenSnapshot(snapshot);
+        // Drops anything loaded since the snapshot as well, together with its place in
+        // the pagination, so that it is loaded again.
+        replaceExpenseScreen(snapshot);
         const message =
           mutationError instanceof Error ? mutationError.message : options.errorFallbackMessage;
         setError(message);
@@ -1623,12 +1609,12 @@ export function ExpensesClient({
         }
       }
     },
-    [applyExpenseScreenSnapshot, captureExpenseScreenSnapshot],
+    [captureExpenseScreenSnapshot, replaceExpenseScreen],
   );
 
   const submit = form.handleSubmit(async (values) => {
-    if (editingExpenseId) {
-      const current = expensesRef.current.find((expense) => expense.id === editingExpenseId);
+    if (editingExpense) {
+      const current = expensesRef.current.find((expense) => expense.id === editingExpense.id);
       if (!current) {
         setError(copy.expenseNotFound);
         return;
@@ -1643,7 +1629,11 @@ export function ExpensesClient({
             ? 'future'
             : 'single'
           : 'single';
-      const payload = buildUpdatePayload(values, scope);
+      const payload = {
+        ...buildExpenseUpdate(editingExpense, values),
+        applyScope: scope,
+        applyToFuture: current.fixed.enabled && values.applyToFuture,
+      };
       const scopedPredicate = current.installment?.seriesId
         ? (expense: Expense) => expense.installment?.seriesId === current.installment?.seriesId
         : current.fixed.templateId
@@ -1777,23 +1767,8 @@ export function ExpensesClient({
       if (typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches) {
         revealMobileComposer();
       }
-      setEditingExpenseId(expense.id);
-      form.reset({
-        date: expense.date,
-        description: expense.description,
-        categoryId: expense.categoryId,
-        amount: Number(expense.amountOriginal),
-        currencyCode: toSupportedCurrencyCode(expense.currencyCode),
-        fxRate: Number(expense.fxRateUsed),
-        paidByUserId: expense.paidByUserId,
-        fixedEnabled: expense.fixed.enabled,
-        nextMonthExpense: false,
-        applyToFuture: expense.fixed.enabled,
-        installmentEnabled: Boolean(expense.installment),
-        installmentCount: expense.installment?.total ?? 2,
-        installmentEntryMode: 'perInstallment',
-        totalAmount: undefined,
-      });
+      setEditingExpense(expense);
+      form.reset(toExpenseFormValues(expense));
       jumpToExpenseEditor();
     },
     [form, jumpToExpenseEditor, revealMobileComposer],
@@ -1854,12 +1829,7 @@ export function ExpensesClient({
       paidByUserId: expense.paidByUserId,
       fixed: { enabled: expense.fixed.enabled },
       installment: expense.installment
-        ? {
-            enabled: true,
-            count: expense.installment.total,
-            entryMode: 'perInstallment',
-            perInstallmentAmount: Number(expense.amountOriginal),
-          }
+        ? toInstallmentInput(toExpenseFormValues(expense))
         : undefined,
     };
     const optimisticExpense = buildOptimisticCreateExpense(payload, 'clone', expense);
@@ -1918,7 +1888,7 @@ export function ExpensesClient({
       execute: () => deleteExpense(expense.id, 'single'),
       onSuccess: () => {
         if (editingExpenseId === expense.id) {
-          setEditingExpenseId(null);
+          setEditingExpense(null);
           resetForm(sortedActiveCategories[0]?.id ?? '');
         }
       },
@@ -1965,7 +1935,7 @@ export function ExpensesClient({
       execute: () => deleteExpense(scopedExpense.id, scope),
       onSuccess: (_result, mutationToken) => {
         setScopeDialog(null);
-        setEditingExpenseId(null);
+        setEditingExpense(null);
         resetForm(sortedActiveCategories[0]?.id ?? '');
         void runBackgroundRefresh(
           mutationToken,
@@ -2149,8 +2119,14 @@ export function ExpensesClient({
       const shouldPrefetchByProximity =
         rowsRemainingAfterPage <= maxRowsPerSection * PREFETCH_AHEAD_PAGES;
       const shouldPrefetchByTtl = cacheAgeMs > SECTION_CACHE_TTL_MS && section.currentPage === 1;
+      const isVisible = selectedExpenseType === 'all' || selectedExpenseType === section.key;
+      const isOrderIncomplete =
+        isVisible &&
+        !Number.isFinite(
+          getRequiredRowCount({ sortField, sortDirection, targetPage: 1, maxRowsPerSection }),
+        );
 
-      if (!shouldPrefetchByProximity && !shouldPrefetchByTtl) {
+      if (!shouldPrefetchByProximity && !shouldPrefetchByTtl && !isOrderIncomplete) {
         continue;
       }
 
@@ -2163,9 +2139,21 @@ export function ExpensesClient({
       sectionPrefetchTargetRef.current[section.key] = prefetchTargetKey;
       void ensureRowsForSection(section.key, targetPage).catch(() => {
         sectionPrefetchTargetRef.current[section.key] = null;
+        if (isOrderIncomplete) {
+          setError(copy.sortIncomplete);
+        }
       });
     }
-  }, [ensureRowsForSection, maxRowsPerSection, sectionPagination, sectionSummaries]);
+  }, [
+    copy.sortIncomplete,
+    ensureRowsForSection,
+    maxRowsPerSection,
+    sectionPagination,
+    sectionSummaries,
+    selectedExpenseType,
+    sortDirection,
+    sortField,
+  ]);
 
   return (
     <AppShell
@@ -2264,9 +2252,9 @@ export function ExpensesClient({
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
                 <div className="mx-auto w-full max-w-[30rem] space-y-4 pb-[calc(env(safe-area-inset-bottom)+1rem)]">
                   <ExpenseComposerFields
-                    categories={sortedActiveCategories}
+                    categories={composerCategories}
                     copy={copy}
-                    editingExpenseId={editingExpenseId}
+                    editingExpense={editingExpense}
                     exchangeRates={exchangeRates}
                     form={form}
                     locale={locale}
@@ -2333,9 +2321,9 @@ export function ExpensesClient({
                 </div>
                 <div className="space-y-4" id="add-expense-panel">
                   <ExpenseComposerFields
-                    categories={sortedActiveCategories}
+                    categories={composerCategories}
                     copy={copy}
-                    editingExpenseId={editingExpenseId}
+                    editingExpense={editingExpense}
                     exchangeRates={exchangeRates}
                     form={form}
                     locale={locale}

@@ -9,7 +9,7 @@ Open **Fairsplit → Settings → Security → Agent integrations**. Create a to
 Integration tokens are deliberately limited to these transaction routes:
 
 - list household members and categories
-- list one month's expenses and incomes
+- list one month's expenses and incomes, generating its recurring and installment expenses
 - create, update, and delete expenses
 - create, update, and delete individual income entries
 
@@ -83,5 +83,7 @@ ChatGPT cannot connect directly to a local stdio server. Deploy the HTTPS endpoi
 - `create_expense`
 - `update_expense`
 - `delete_expense`
+
+`list_month` first generates the recurring and installment expenses due in that month, as opening it in the app does. `delete_expense` deletes only the given occurrence unless `applyScope` is `future` or `all`, and returns the scope it used. `update_expense` on an installment also changes the later ones unless `applyScope` is `single`.
 
 Write tools accept an exact household-member or category name as well as an id. Ambiguous or missing names fail instead of guessing.

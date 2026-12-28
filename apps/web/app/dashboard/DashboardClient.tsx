@@ -23,6 +23,7 @@ import { Nav } from '../../components/Nav';
 import { TitleMark } from '../../components/TitleMark';
 import { LocaleSync } from '../../components/LocaleSync';
 import { getSuperCategoryAccentColor } from '../../lib/theme';
+import { formatNames, getTransfers, missingPercentageNames } from '../../lib/household-split';
 import { formatCountLabel, localeTags, t } from '../../lib/i18n';
 import { PersonalAllowanceCard } from './PersonalAllowanceCard';
 
@@ -86,6 +87,8 @@ function DashboardClientContent({
   const { isPending } = useMonthNavigationPending();
   const copy = t(locale).dashboard;
   const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
+  const transfers = getTransfers(settlement);
+  const missingNames = missingPercentageNames(users, settlement.userIdsWithoutPercentage);
   const incomeByUser: Record<string, number> = {};
   for (const income of incomes) {
     incomeByUser[income.userId] = (incomeByUser[income.userId] ?? 0) + Number(income.amountArs);
@@ -171,6 +174,19 @@ function DashboardClientContent({
             </p>
           </div>
         ) : null}
+        {missingNames.length > 0 ? (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-900">
+            <p>{copy.missingPercentage(formatNames(missingNames, locale), missingNames.length)}</p>
+            <p className="mt-2">
+              <Link
+                className="font-semibold underline decoration-2 underline-offset-2"
+                href="/settings#settings-split-policy"
+              >
+                {copy.setPercentages}
+              </Link>
+            </p>
+          </div>
+        ) : null}
         {materializationMessage ? (
           <p className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-900">
             {materializationMessage}
@@ -197,16 +213,25 @@ function DashboardClientContent({
 
         <section className="rounded-3xl border border-brand-100 bg-surface-soft px-6 py-7 shadow-sm md:px-9">
           <h2 className="text-sm font-semibold text-brand-700">{copy.settlement}</h2>
-          {settlement.transfer ? (
+          {transfers.length > 0 ? (
             <div className="mt-3 space-y-2">
-              <p className="text-2xl font-semibold leading-snug text-ink-strong md:text-3xl">
-                {copy.transferSentence(
-                  usersById[settlement.transfer.fromUserId]?.name ?? settlement.transfer.fromUserId,
-                  formatMoney(settlement.transfer.amount, locale),
-                  usersById[settlement.transfer.toUserId]?.name ?? settlement.transfer.toUserId,
-                )}
-              </p>
-              <p className="text-sm text-ink-muted">{copy.transferBalances}</p>
+              <ul className={transfers.length > 1 ? 'space-y-2 pb-1' : undefined}>
+                {transfers.map((transfer) => (
+                  <li
+                    className={`font-semibold leading-snug text-ink-strong ${
+                      transfers.length > 1 ? 'text-xl md:text-2xl' : 'text-2xl md:text-3xl'
+                    }`}
+                    key={`${transfer.fromUserId}-${transfer.toUserId}`}
+                  >
+                    {copy.transferSentence(
+                      usersById[transfer.fromUserId]?.name ?? transfer.fromUserId,
+                      formatMoney(transfer.amount, locale),
+                      usersById[transfer.toUserId]?.name ?? transfer.toUserId,
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <p className="text-sm text-ink-muted">{copy.transfersBalance(transfers.length)}</p>
             </div>
           ) : (
             <div className="mt-3 space-y-2">
@@ -254,7 +279,11 @@ function DashboardClientContent({
                           : 'bg-rose-50 text-rose-700'
                       }`}
                     >
-                      {isPositiveDifference ? copy.overpaid : copy.needsToSend}
+                      {difference === 0
+                        ? copy.even
+                        : isPositiveDifference
+                          ? copy.overpaid
+                          : copy.needsToSend}
                     </span>
                   </div>
                   <div className="rounded-2xl border border-stroke bg-surface-muted/70 px-4 py-4">
@@ -267,7 +296,11 @@ function DashboardClientContent({
                       {formatMoney(absoluteDifference, locale)}
                     </p>
                     <p className="mt-1 text-sm text-ink-muted">
-                      {isPositiveDifference ? copy.coveredMore : copy.needsToSendThisMonth}
+                      {difference === 0
+                        ? copy.coveredExactly
+                        : isPositiveDifference
+                          ? copy.coveredMore
+                          : copy.needsToSendThisMonth}
                     </p>
                   </div>
                   <dl className="space-y-3 border-t border-stroke/60 pt-3 text-sm">
@@ -303,7 +336,7 @@ function DashboardClientContent({
                     className="px-5 py-4 text-xs font-bold uppercase tracking-[0.14em] md:px-8"
                     scope="col"
                   >
-                    {copy.partner}
+                    {copy.person}
                   </th>
                   <th
                     className="px-5 py-4 text-right text-xs font-bold uppercase tracking-[0.14em] md:px-8"
