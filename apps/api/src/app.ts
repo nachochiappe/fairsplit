@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import Decimal from 'decimal.js';
 import express, { type ErrorRequestHandler, Express, Request, Response } from 'express';
-import { prisma } from '@fairsplit/db';
+import { prisma, type Prisma } from '@fairsplit/db';
 import type { Logger } from '@fairsplit/logging';
 import {
   applyScopeSchema,
@@ -28,19 +28,33 @@ import {
   propagateInstallmentDelete,
   propagateInstallmentUpdate,
   resolveCreateExpenseAmount,
+  scheduleInstallments,
   toExpenseInstallmentDto,
 } from './lib/installments';
+import { getPrismaErrorCode, RequestError } from './lib/errors';
+import {
+  decodeExpenseCursor,
+  encodeExpenseCursor,
+  expenseCursorSchema,
+  isAfterPosition,
+  toExpensePosition,
+  type ExpensePosition,
+} from './lib/expense-cursor';
 import {
   applyTemplateValuesToFutureMonths,
   deleteFixedExpense,
   ensureFixedExpensesForMonth,
+  lockTemplates,
+  recordRecurringMove,
   resolveFxRateForMonth,
 } from './lib/fixed-expenses';
 import { computeArsAmount } from './lib/money';
+import { lockRatesForInstallments, saveFirstMonthRate, saveMonthRate } from './lib/month-rates';
 import { createApiHttpLogger, createApiLogger } from './lib/logger';
 import {
   getSessionSecret,
   issueSessionToken,
+  refreshSessionToken,
   verifySessionToken,
   type SessionClaims,
 } from './lib/session';
@@ -51,7 +65,12 @@ import {
   type CachedUserContext,
 } from './lib/user-context-cache';
 import { verifySupabaseAccessToken } from './lib/supabase-auth';
-import { createRateLimit, hashedRateLimitKey, requestIpKey } from './lib/rate-limit';
+import {
+  createRateLimit,
+  hashedRateLimitKey,
+  requestClientKey,
+  requestIpKey,
+} from './lib/rate-limit';
 import { calculatePersonalBudgetForecast, previousMonths } from './lib/personal-budget';
 import {
   generateAuthenticationOptions,
@@ -120,7 +139,7 @@ export const expenseListQuerySchema = z
     sortBy: z.enum(['date', 'description', 'category', 'amountArs', 'paidBy']).optional(),
     sortDir: z.enum(['asc', 'desc']).optional(),
     limit: z.coerce.number().int().min(1).max(200).optional(),
-    cursor: entityIdSchema.optional(),
+    cursor: expenseCursorSchema.optional(),
     includeCount: z
       .union([z.boolean(), z.enum(['true', 'false'])])
       .transform((value) => (typeof value === 'boolean' ? value : value === 'true'))
@@ -176,6 +195,9 @@ export const createIntegrationTokenSchema = z
     name: z.string().trim().min(1).max(80),
   })
   .strict();
+export const logoutAllSchema = z.object({
+  revokeIntegrationTokens: z.boolean().optional(),
+});
 export const createCategorySchema = z.object({
   name: nameSchema,
   icon: categoryIconSchema.optional(),
@@ -314,23 +336,52 @@ function serializeIncome(income: {
   };
 }
 
+/**
+ * Two groups clash when their slugs do, so names in any script have to keep their
+ * own letters. A name without letters or digits, such as an emoji, gets a slug
+ * derived from the name itself: different names stay apart and equal ones clash.
+ */
 function slugify(value: string): string {
-  return value
+  const slug = value
     .trim()
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  if (slug.length === 0) {
+    return `group-${createHash('sha256').update(value.trim()).digest('hex').slice(0, 12)}`;
+  }
+  return Array.from(slug).slice(0, 48).join('');
 }
 
-function getPrismaErrorCode(error: unknown): string | null {
-  if (!error || typeof error !== 'object') {
-    return null;
+/**
+ * Makes the slug of a new or changed name available, or refuses the name when an
+ * active group of the household already goes by it. The stored slug alone cannot
+ * tell: archived groups keep theirs, and it did not always follow the name. Global
+ * groups have no household and are never matched.
+ */
+async function claimSuperCategorySlug(
+  tx: Prisma.TransactionClient,
+  householdId: string,
+  slug: string,
+  ownId?: string,
+): Promise<void> {
+  const others = await tx.superCategory.findMany({
+    where: { householdId, id: { not: ownId } },
+    select: { id: true, name: true, slug: true, archivedAt: true },
+  });
+  if (others.some((group) => !group.archivedAt && slugify(group.name) === slug)) {
+    throw new RequestError('Super category name already exists.', 409);
   }
-  const candidate = error as { code?: unknown };
-  return typeof candidate.code === 'string' ? candidate.code : null;
+  const holder = others.find((group) => group.slug === slug);
+  if (holder) {
+    await tx.superCategory.update({
+      where: { id: holder.id },
+      data: { slug: `${slug}-${holder.id}` },
+    });
+  }
 }
 
 function serializeCategory(category: {
@@ -451,6 +502,8 @@ interface RequestUserContext {
   sessionId: string;
   /** When that session's token expires, which bounds how long a revocation row matters. */
   sessionExpiresAt: Date;
+  /** The claims the request arrived with, which may predate household setup. */
+  session: SessionClaims;
 }
 
 interface CreateAppOptions {
@@ -609,6 +662,7 @@ async function requireUserContext(req: Request, res: Response): Promise<RequestU
     onboardingHouseholdDecisionAt: user.onboardingHouseholdDecisionAt,
     sessionId: session.sid,
     sessionExpiresAt: new Date(session.exp * 1000),
+    session,
   };
 }
 
@@ -694,6 +748,43 @@ function normalizeInviteCode(rawCode: string): string {
     .replace(/[^A-Z0-9]/g, '');
 }
 
+/** Members who joined after the percentages were saved have none, and count as 0%. */
+function findUserIdsWithoutPercentage(
+  users: Array<{ id: string }>,
+  shares: Array<{ userId: string }>,
+): string[] {
+  const withPercentage = new Set(shares.map((share) => share.userId));
+  return users.map((user) => user.id).filter((id) => !withPercentage.has(id));
+}
+
+function serializeSplitPolicy(
+  method: 'income' | 'custom',
+  users: Array<{ id: string; name: string }>,
+  shares: Array<{ userId: string; percentage: Prisma.Decimal }>,
+) {
+  const savedPercentages = new Map(
+    shares.map((share) => [share.userId, share.percentage.toFixed(2)]),
+  );
+  const defaultHundredths = Math.floor(10_000 / Math.max(users.length, 1));
+  const defaultRemainder = 10_000 - defaultHundredths * users.length;
+  // Until a custom split is first saved, equal shares are suggested.
+  const hasSavedShares = shares.length > 0;
+  const missing =
+    hasSavedShares || method === 'custom' ? findUserIdsWithoutPercentage(users, shares) : [];
+
+  return {
+    method,
+    shares: users.map((user, index) => ({
+      userId: user.id,
+      userName: user.name,
+      percentage: hasSavedShares
+        ? (savedPercentages.get(user.id) ?? '0.00')
+        : ((defaultHundredths + (index < defaultRemainder ? 1 : 0)) / 100).toFixed(2),
+      percentageMissing: missing.includes(user.id),
+    })),
+  };
+}
+
 const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
@@ -722,40 +813,33 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     const parsed = currencyCodeSchema.safeParse(value);
     return parsed.success ? parsed.data : 'ARS';
   };
-  const resolveIncomeMoney = async (input: {
-    amount: Decimal.Value;
-    currencyCode: string;
-    explicitFxRate?: number;
-    householdId: string;
-    month: string;
-    preserveFxRate?: Decimal.Value;
-  }) => {
+  const resolveIncomeMoney = async (
+    tx: Prisma.TransactionClient,
+    input: {
+      amount: Decimal.Value;
+      currencyCode: string;
+      explicitFxRate?: number;
+      householdId: string;
+      month: string;
+      preserveFxRate?: Decimal.Value;
+    },
+  ) => {
     const currencyCode = normalizeCurrencyCode(input.currencyCode);
     let fxRateUsed = '1.000000';
 
     if (currencyCode !== 'ARS') {
       if (input.explicitFxRate !== undefined) {
         fxRateUsed = new Decimal(input.explicitFxRate).toFixed(6);
-        await prisma.monthlyExchangeRate.upsert({
-          where: {
-            householdId_month_currencyCode: {
-              householdId: input.householdId,
-              month: input.month,
-              currencyCode,
-            },
-          },
-          update: {},
-          create: {
-            householdId: input.householdId,
-            month: input.month,
-            currencyCode,
-            rateToArs: fxRateUsed,
-          },
+        await saveFirstMonthRate(tx, {
+          householdId: input.householdId,
+          month: input.month,
+          currencyCode,
+          rateToArs: fxRateUsed,
         });
       } else if (input.preserveFxRate !== undefined) {
         fxRateUsed = new Decimal(input.preserveFxRate).toFixed(6);
       } else {
-        const rate = await prisma.monthlyExchangeRate.findUnique({
+        const rate = await tx.monthlyExchangeRate.findUnique({
           where: {
             householdId_month_currencyCode: {
               householdId: input.householdId,
@@ -796,10 +880,10 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
   // Browser traffic reaches the API through the same-origin Next.js BFF. The
   // API deliberately emits no CORS headers, so browsers cannot call it from an
   // arbitrary origin even if the API's network endpoint is publicly reachable.
-  const authLinkIpLimit = createRateLimit({
+  const authLinkClientLimit = createRateLimit({
     limit: AUTH_RATE_LIMIT_MAX,
     windowMs: AUTH_RATE_LIMIT_WINDOW_MS,
-    key: requestIpKey,
+    key: requestClientKey,
   });
   const authLinkTokenLimit = createRateLimit({
     limit: AUTH_TOKEN_RATE_LIMIT_MAX,
@@ -808,13 +892,13 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       hashedRateLimitKey(
         'auth-token',
         typeof request.body?.accessToken === 'string' ? request.body.accessToken : undefined,
-        requestIpKey(request),
+        requestClientKey(request),
       ),
   });
-  const passkeyLoginIpLimit = createRateLimit({
+  const passkeyLoginClientLimit = createRateLimit({
     limit: AUTH_RATE_LIMIT_MAX,
     windowMs: AUTH_RATE_LIMIT_WINDOW_MS,
-    key: requestIpKey,
+    key: requestClientKey,
   });
   const passkeyCredentialLimit = createRateLimit({
     limit: PASSKEY_CREDENTIAL_RATE_LIMIT_MAX,
@@ -823,7 +907,7 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       hashedRateLimitKey(
         'passkey-credential',
         typeof request.body?.response?.id === 'string' ? request.body.response.id : undefined,
-        requestIpKey(request),
+        requestClientKey(request),
       ),
   });
   const passkeyRegistrationLimit = createRateLimit({
@@ -851,7 +935,7 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
 
   app.post(
     '/api/auth/link',
-    authLinkIpLimit,
+    authLinkClientLimit,
     authLinkTokenLimit,
     async (req: Request, res: Response) => {
       const parsed = authLinkSchema.safeParse(req.body);
@@ -1017,12 +1101,17 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
   /**
    * Signs out every device, for a lost or stolen one. `sessionRevokedAt` kills
    * every token issued up to now in a single write, which makes the per-session
-   * rows redundant.
+   * rows redundant. Integration tokens are not sessions: they keep working unless the
+   * request asks to revoke them too, because they cannot be restored afterwards.
    */
   app.post('/api/auth/logout-all', async (req: Request, res: Response) => {
     const user = await requireUserContext(req, res);
     if (!user) {
       return;
+    }
+    const parsed = logoutAllSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.flatten() });
     }
 
     await prisma.$transaction([
@@ -1033,10 +1122,45 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
         data: { sessionRevokedAt: new Date(Date.now() + 1000) },
       }),
       prisma.revokedSession.deleteMany({ where: { userId: user.userId } }),
+      ...(parsed.data.revokeIntegrationTokens
+        ? [
+            prisma.integrationToken.updateMany({
+              where: { userId: user.userId, revokedAt: null },
+              data: { revokedAt: new Date() },
+            }),
+          ]
+        : []),
     ]);
     invalidateUserContext(user.userId);
 
     res.status(204).send();
+  });
+
+  /**
+   * Whether setup is needed is written into the session token, and only the device
+   * that completes it receives a new one. Any other device signed in at the time
+   * would keep being sent to onboarding, which then refuses it because setup is
+   * already done. This is how such a device catches up.
+   */
+  app.post('/api/auth/session/refresh', async (req: Request, res: Response) => {
+    const auth = await requireUserContext(req, res);
+    if (!auth) {
+      return;
+    }
+
+    // Read past the cache, which another instance's household change does not reach.
+    const user = await loadUserContext(auth.userId);
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid authentication context.' });
+    }
+    if (user.householdId === null && user.onboardingHouseholdDecisionAt === null) {
+      return res.json({ needsHouseholdSetup: true });
+    }
+
+    return res.json({
+      needsHouseholdSetup: false,
+      sessionToken: refreshSessionToken(auth.session, getSessionSecret()),
+    });
   });
 
   const resolveWebAuthnConfig = (req: Request, res: Response) => {
@@ -1324,7 +1448,7 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
 
   app.post(
     '/api/auth/passkeys/authentication/options',
-    passkeyLoginIpLimit,
+    passkeyLoginClientLimit,
     async (req: Request, res: Response) => {
       const config = resolveWebAuthnConfig(req, res);
       if (!config) {
@@ -1346,7 +1470,7 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
 
   app.post(
     '/api/auth/passkeys/authentication/verify',
-    passkeyLoginIpLimit,
+    passkeyLoginClientLimit,
     passkeyCredentialLimit,
     async (req: Request, res: Response) => {
       const parsed = passkeyAuthenticationVerifySchema.safeParse(req.body);
@@ -1475,23 +1599,9 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
         },
       },
     });
-    const savedPercentages = new Map(
-      household.splitShares.map((share) => [share.userId, share.percentage.toFixed(2)]),
+    return res.json(
+      serializeSplitPolicy(household.splitMethod, household.users, household.splitShares),
     );
-    const defaultHundredths = Math.floor(10_000 / Math.max(household.users.length, 1));
-    const defaultRemainder = 10_000 - defaultHundredths * household.users.length;
-    const hasSavedShares = household.splitShares.length > 0;
-
-    return res.json({
-      method: household.splitMethod,
-      shares: household.users.map((user, index) => ({
-        userId: user.id,
-        userName: user.name,
-        percentage: hasSavedShares
-          ? (savedPercentages.get(user.id) ?? '0.00')
-          : ((defaultHundredths + (index < defaultRemainder ? 1 : 0)) / 100).toFixed(2),
-      })),
-    });
   });
 
   app.put('/api/household/split-policy', async (req: Request, res: Response) => {
@@ -1525,6 +1635,13 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     }
 
     await prisma.$transaction(async (tx) => {
+      // Updating the household first makes two members saving at once take turns, instead
+      // of both replacing the same shares.
+      await tx.household.update({
+        where: { id: auth.householdId },
+        data: { splitMethod: parsed.data.method },
+      });
+
       if (parsed.data.method === 'custom') {
         await tx.householdSplitShare.deleteMany({ where: { householdId: auth.householdId } });
         await tx.householdSplitShare.createMany({
@@ -1535,28 +1652,13 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
           })),
         });
       }
-
-      await tx.household.update({
-        where: { id: auth.householdId },
-        data: { splitMethod: parsed.data.method },
-      });
     });
 
     const storedShares = await prisma.householdSplitShare.findMany({
       where: { householdId: auth.householdId },
       select: { userId: true, percentage: true },
     });
-    const percentagesByUser = new Map(
-      storedShares.map((share) => [share.userId, share.percentage.toFixed(2)]),
-    );
-    return res.json({
-      method: parsed.data.method,
-      shares: householdUsers.map((user) => ({
-        userId: user.id,
-        userName: user.name,
-        percentage: percentagesByUser.get(user.id) ?? '0.00',
-      })),
-    });
+    return res.json(serializeSplitPolicy(parsed.data.method, householdUsers, storedShares));
   });
 
   app.post('/api/household/invites', inviteCreateLimit, async (req: Request, res: Response) => {
@@ -1696,6 +1798,22 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
           });
           if (consumed.count !== 1) {
             throw new Error('Invite code is no longer valid.');
+          }
+
+          // Percentages set by someone living alone say nothing about how two people
+          // share, and would leave the newcomer owing 0% for good. With more members
+          // the split is an agreement that also applies to past months, so it stays.
+          const otherMembers = await tx.user.count({
+            where: { householdId: invite.householdId, id: { not: auth.userId } },
+          });
+          if (otherMembers === 1) {
+            await tx.householdSplitShare.deleteMany({
+              where: { householdId: invite.householdId },
+            });
+            await tx.household.update({
+              where: { id: invite.householdId },
+              data: { splitMethod: 'income' },
+            });
           }
 
           if (vacatedHouseholdId) {
@@ -2277,11 +2395,28 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
 
     await prisma.$transaction(async (tx) => {
       if (replacementCategory) {
-        await tx.expense.updateMany({
+        await lockRatesForInstallments(tx, auth.householdId);
+        // Same order as edits: templates before their occurrences, and both by id. An
+        // update on its own locks rows in any order.
+        const templates = await tx.expenseTemplate.findMany({
+          where: { categoryId: sourceCategory.id, householdId: auth.householdId },
+          select: { id: true },
+        });
+        await lockTemplates(
+          tx,
+          templates.map((template) => template.id),
+        );
+        await tx.expenseTemplate.updateMany({
           where: { categoryId: sourceCategory.id, householdId: auth.householdId },
           data: { categoryId: replacementCategory.id },
         });
-        await tx.expenseTemplate.updateMany({
+        await tx.$queryRaw`
+          SELECT "id" FROM "Expense"
+          WHERE "householdId" = ${auth.householdId} AND "categoryId" = ${sourceCategory.id}
+          ORDER BY "id"
+          FOR UPDATE
+        `;
+        await tx.expense.updateMany({
           where: { categoryId: sourceCategory.id, householdId: auth.householdId },
           data: { categoryId: replacementCategory.id },
         });
@@ -2338,28 +2473,33 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       return res.status(400).json({ error: parsed.error.flatten() });
     }
 
-    const slugBase = slugify(parsed.data.name);
-    const slug = slugBase.length > 0 ? slugBase : 'group';
+    const slug = slugify(parsed.data.name);
 
     try {
-      const created = await prisma.superCategory.create({
-        data: {
-          name: parsed.data.name,
-          slug,
-          householdId: auth.householdId,
-          color: parsed.data.color ?? '#64748b',
-          icon: parsed.data.icon ?? inferCategoryIcon(parsed.data.name),
-          sortOrder: parsed.data.sortOrder ?? 1000,
-          isSystem: false,
-        },
-        include: {
-          _count: {
-            select: { categories: true },
+      const created = await prisma.$transaction(async (tx) => {
+        await claimSuperCategorySlug(tx, auth.householdId, slug);
+        return tx.superCategory.create({
+          data: {
+            name: parsed.data.name,
+            slug,
+            householdId: auth.householdId,
+            color: parsed.data.color ?? '#64748b',
+            icon: parsed.data.icon ?? inferCategoryIcon(parsed.data.name),
+            sortOrder: parsed.data.sortOrder ?? 1000,
+            isSystem: false,
           },
-        },
+          include: {
+            _count: {
+              select: { categories: true },
+            },
+          },
+        });
       });
       return res.status(201).json(serializeSuperCategory(created));
     } catch (error) {
+      if (error instanceof RequestError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       const code = getPrismaErrorCode(error);
       if (code === 'P2002') {
         return res.status(409).json({ error: 'Super category name already exists.' });
@@ -2396,7 +2536,7 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
         id: req.params.id,
         OR: [{ householdId: auth.householdId }, { householdId: null, isSystem: true }],
       },
-      select: { id: true, isSystem: true },
+      select: { id: true, isSystem: true, name: true },
     });
     if (!superCategory) {
       return res.status(404).json({ error: 'Super category not found.' });
@@ -2405,23 +2545,35 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       return res.status(400).json({ error: 'System super categories cannot be edited.' });
     }
 
+    const newName =
+      parsed.data.name && parsed.data.name !== superCategory.name ? parsed.data.name : null;
+    const newSlug = newName ? slugify(newName) : null;
+
     try {
-      const updated = await prisma.superCategory.update({
-        where: { id: superCategory.id },
-        data: {
-          ...(parsed.data.name ? { name: parsed.data.name } : {}),
-          ...(parsed.data.color ? { color: parsed.data.color } : {}),
-          ...(parsed.data.icon !== undefined ? { icon: parsed.data.icon } : {}),
-          ...(parsed.data.sortOrder !== undefined ? { sortOrder: parsed.data.sortOrder } : {}),
-        },
-        include: {
-          _count: {
-            select: { categories: true },
+      const updated = await prisma.$transaction(async (tx) => {
+        if (newSlug) {
+          await claimSuperCategorySlug(tx, auth.householdId, newSlug, superCategory.id);
+        }
+        return tx.superCategory.update({
+          where: { id: superCategory.id },
+          data: {
+            ...(newName && newSlug ? { name: newName, slug: newSlug } : {}),
+            ...(parsed.data.color ? { color: parsed.data.color } : {}),
+            ...(parsed.data.icon !== undefined ? { icon: parsed.data.icon } : {}),
+            ...(parsed.data.sortOrder !== undefined ? { sortOrder: parsed.data.sortOrder } : {}),
           },
-        },
+          include: {
+            _count: {
+              select: { categories: true },
+            },
+          },
+        });
       });
       return res.json(serializeSuperCategory(updated));
     } catch (error) {
+      if (error instanceof RequestError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       const code = getPrismaErrorCode(error);
       if (code === 'P2025') {
         return res.status(404).json({ error: 'Super category not found.' });
@@ -2538,27 +2690,22 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     }
 
     const normalizedRate = new Decimal(parsed.data.rateToArs).toFixed(6);
-    const existing = await prisma.monthlyExchangeRate.findFirst({
-      where: {
-        month: parsed.data.month,
-        currencyCode: parsed.data.currencyCode,
-        householdId: auth.householdId,
-      },
-      select: { id: true },
-    });
-    const rate = existing
-      ? await prisma.monthlyExchangeRate.update({
-          where: { id: existing.id },
-          data: { rateToArs: normalizedRate },
-        })
-      : await prisma.monthlyExchangeRate.create({
-          data: {
-            month: parsed.data.month,
-            currencyCode: parsed.data.currencyCode,
-            rateToArs: normalizedRate,
-            householdId: auth.householdId,
-          },
-        });
+    let rate;
+    try {
+      rate = await prisma.$transaction((tx) =>
+        saveMonthRate(tx, {
+          householdId: auth.householdId,
+          month: parsed.data.month,
+          currencyCode: parsed.data.currencyCode,
+          rateToArs: normalizedRate,
+        }),
+      );
+    } catch (error) {
+      if (error instanceof RangeError) {
+        return res.status(400).json({ error: error.message });
+      }
+      throw error;
+    }
 
     return res.json({
       id: rate.id,
@@ -2662,15 +2809,13 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
               fxRateUsed = normalizedFxRate;
 
               if (!monthRate) {
-                const createdRate = await tx.monthlyExchangeRate.create({
-                  data: {
-                    month: parsed.data.month,
-                    currencyCode,
-                    rateToArs: normalizedFxRate,
-                    householdId: auth.householdId,
-                  },
+                const savedRate = await saveFirstMonthRate(tx, {
+                  householdId: auth.householdId,
+                  month: parsed.data.month,
+                  currencyCode,
+                  rateToArs: normalizedFxRate,
                 });
-                monthRateByCurrency.set(currencyCode, createdRate.rateToArs.toFixed(6));
+                monthRateByCurrency.set(currencyCode, savedRate.rateToArs.toFixed(6));
               }
             } else if (monthRate) {
               fxRateUsed = monthRate;
@@ -2746,25 +2891,27 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     }
 
     try {
-      const money = await resolveIncomeMoney({
-        amount: parsed.data.amount,
-        currencyCode: parsed.data.currencyCode,
-        explicitFxRate: parsed.data.fxRate,
-        householdId: auth.householdId,
-        month: parsed.data.month,
-      });
-      const created = await prisma.monthlyIncome.create({
-        data: {
-          month: parsed.data.month,
-          userId: parsed.data.userId,
+      const created = await prisma.$transaction(async (tx) => {
+        const money = await resolveIncomeMoney(tx, {
+          amount: parsed.data.amount,
+          currencyCode: parsed.data.currencyCode,
+          explicitFxRate: parsed.data.fxRate,
           householdId: auth.householdId,
-          description: parsed.data.description,
-          amount: money.amountArs,
-          amountOriginal: money.amountOriginal,
-          currencyCode: money.currencyCode,
-          fxRateUsed: money.fxRateUsed,
-        },
-        include: { user: { select: { name: true } } },
+          month: parsed.data.month,
+        });
+        return tx.monthlyIncome.create({
+          data: {
+            month: parsed.data.month,
+            userId: parsed.data.userId,
+            householdId: auth.householdId,
+            description: parsed.data.description,
+            amount: money.amountArs,
+            amountOriginal: money.amountOriginal,
+            currencyCode: money.currencyCode,
+            fxRateUsed: money.fxRateUsed,
+          },
+          include: { user: { select: { name: true } } },
+        });
       });
       return res.status(201).json(serializeIncome(created));
     } catch (error) {
@@ -2813,26 +2960,28 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       currencyCode === existing.currencyCode;
 
     try {
-      const money = await resolveIncomeMoney({
-        amount: parsed.data.amount ?? existing.amountOriginal,
-        currencyCode,
-        explicitFxRate: parsed.data.fxRate,
-        householdId: auth.householdId,
-        month,
-        ...(canPreserveFxRate ? { preserveFxRate: existing.fxRateUsed } : {}),
-      });
-      const updated = await prisma.monthlyIncome.update({
-        where: { id: existing.id },
-        data: {
+      const updated = await prisma.$transaction(async (tx) => {
+        const money = await resolveIncomeMoney(tx, {
+          amount: parsed.data.amount ?? existing.amountOriginal,
+          currencyCode,
+          explicitFxRate: parsed.data.fxRate,
+          householdId: auth.householdId,
           month,
-          userId,
-          description: parsed.data.description ?? existing.description,
-          amount: money.amountArs,
-          amountOriginal: money.amountOriginal,
-          currencyCode: money.currencyCode,
-          fxRateUsed: money.fxRateUsed,
-        },
-        include: { user: { select: { name: true } } },
+          ...(canPreserveFxRate ? { preserveFxRate: existing.fxRateUsed } : {}),
+        });
+        return tx.monthlyIncome.update({
+          where: { id: existing.id },
+          data: {
+            month,
+            userId,
+            description: parsed.data.description ?? existing.description,
+            amount: money.amountArs,
+            amountOriginal: money.amountOriginal,
+            currencyCode: money.currencyCode,
+            fxRateUsed: money.fxRateUsed,
+          },
+          include: { user: { select: { name: true } } },
+        });
       });
       return res.json(serializeIncome(updated));
     } catch (error) {
@@ -2960,20 +3109,25 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       : Promise.resolve(null);
 
     if (parsed.data.limit) {
+      let position: ExpensePosition | null = null;
       if (parsed.data.cursor) {
-        const cursorExpense = await prisma.expense.findFirst({
-          where: { AND: [where, { id: parsed.data.cursor }] },
-          select: { id: true },
-        });
-        if (!cursorExpense) {
-          return res.status(400).json({ error: 'Invalid cursor' });
+        position = decodeExpenseCursor(parsed.data.cursor, sortBy, sortDir);
+        if (!position) {
+          const cursorExpense = await prisma.expense.findFirst({
+            where: { AND: [where, { id: parsed.data.cursor }] },
+            include: baseFindManyArgs.include,
+          });
+          if (!cursorExpense) {
+            return res.status(400).json({ error: 'Invalid cursor' });
+          }
+          position = toExpensePosition(cursorExpense, sortBy);
         }
       }
 
       const pagedExpenses = await prisma.expense.findMany({
         ...baseFindManyArgs,
+        where: position ? { AND: [where, isAfterPosition(position, sortBy, sortDir)] } : where,
         take: parsed.data.limit + 1,
-        ...(parsed.data.cursor ? { cursor: { id: parsed.data.cursor }, skip: 1 } : {}),
       });
       const [totals, totalCount] = await Promise.all([
         totalsPromise,
@@ -2981,7 +3135,9 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       ]);
       const hasMore = pagedExpenses.length > parsed.data.limit;
       const expenses = hasMore ? pagedExpenses.slice(0, parsed.data.limit) : pagedExpenses;
-      const nextCursor = hasMore ? (expenses[expenses.length - 1]?.id ?? null) : null;
+      const nextCursor = hasMore
+        ? encodeExpenseCursor(expenses[expenses.length - 1], sortBy, sortDir)
+        : null;
 
       return res.json({
         month: parsed.data.month,
@@ -3022,13 +3178,15 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       return res.status(400).json({ error: parsed.error.flatten() });
     }
 
-    const rows = await prisma.expense.findMany({
+    // Grouped in the database, because the many rows of an installment plan would
+    // otherwise take up the whole limit with a single description.
+    const rows = await prisma.expense.groupBy({
+      by: ['description'],
       where: {
         householdId: auth.householdId,
         description: { contains: parsed.data.q, mode: 'insensitive' },
       },
-      orderBy: [{ date: 'desc' }, { id: 'desc' }],
-      select: { description: true },
+      orderBy: [{ _max: { date: 'desc' } }, { _max: { id: 'desc' } }],
       take: Math.min(parsed.data.limit * 8, 100),
     });
 
@@ -3061,7 +3219,12 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       return res.status(400).json({ error: parsed.error.flatten() });
     }
 
-    const warnings = await ensureFixedExpensesForMonth(parsed.data.month, auth.householdId);
+    const warnings = await ensureFixedExpensesForMonth(
+      parsed.data.month,
+      auth.householdId,
+      (error, templateId) =>
+        req.log.error({ err: error, templateId }, 'Failed to generate recurring expense'),
+    );
     await ensureInstallmentsForMonth(parsed.data.month, auth.householdId);
 
     return res.json({ month: parsed.data.month, warnings });
@@ -3092,73 +3255,79 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     }
 
     const currencyCode = parsed.data.currencyCode;
-    const fxRateUsed = await resolveFxRateForMonth({
-      month: parsed.data.month,
-      currencyCode,
-      householdId: auth.householdId,
-      explicitFxRate: parsed.data.fxRate,
-    });
-    if (!fxRateUsed) {
-      return res.status(400).json({
-        error: `Missing exchange rate for ${currencyCode} in ${parsed.data.month}. Configure a monthly exchange rate or provide an override.`,
-      });
-    }
-
     const installmentPayload = resolveCreateExpenseAmount(parsed.data);
-    let amountArs: string;
+    let created;
     try {
-      amountArs = computeArsAmount(installmentPayload.amountOriginal, fxRateUsed);
+      created = await prisma.$transaction(async (tx) => {
+        if (installmentPayload.isInstallment) {
+          await lockRatesForInstallments(tx, auth.householdId);
+        }
+        const fxRateUsed = await resolveFxRateForMonth(tx, {
+          month: parsed.data.month,
+          currencyCode,
+          householdId: auth.householdId,
+          explicitFxRate: parsed.data.fxRate,
+        });
+        if (!fxRateUsed) {
+          throw new RequestError(
+            `Missing exchange rate for ${currencyCode} in ${parsed.data.month}. Configure a monthly exchange rate or provide an override.`,
+          );
+        }
+        const amountArs = computeArsAmount(installmentPayload.amountOriginal, fxRateUsed);
+
+        const template = parsed.data.fixed?.enabled
+          ? await tx.expenseTemplate.create({
+              data: {
+                description: parsed.data.description,
+                categoryId: parsed.data.categoryId,
+                amountOriginal: installmentPayload.amountOriginal,
+                amountArs,
+                currencyCode,
+                fxRate: fxRateUsed,
+                paidByUserId: parsed.data.paidByUserId,
+                householdId: auth.householdId,
+                dayOfMonth: new Date(`${parsed.data.date}T12:00:00.000Z`).getUTCDate(),
+                isActive: true,
+              },
+            })
+          : null;
+
+        const expense = await tx.expense.create({
+          data: {
+            month: parsed.data.month,
+            date: new Date(`${parsed.data.date}T12:00:00.000Z`),
+            description: parsed.data.description,
+            categoryId: parsed.data.categoryId,
+            amountOriginal: installmentPayload.amountOriginal,
+            amountArs,
+            currencyCode,
+            fxRateUsed,
+            householdId: auth.householdId,
+            templateId: template?.id ?? null,
+            paidByUserId: parsed.data.paidByUserId,
+            isInstallment: installmentPayload.isInstallment,
+            installmentSeriesId: installmentPayload.installmentSeriesId,
+            installmentNumber: installmentPayload.installmentNumber,
+            installmentTotal: installmentPayload.installmentTotal,
+            installmentAmount: installmentPayload.installmentAmount,
+            installmentSource: installmentPayload.installmentSource,
+            originalTotalAmount: installmentPayload.originalTotalAmount,
+            createdFromSeries: installmentPayload.createdFromSeries,
+          },
+          include: { paidByUser: true, category: { include: { superCategory: true } } },
+        });
+        await scheduleInstallments(tx, expense);
+        return expense;
+      });
     } catch (error) {
+      if (error instanceof RequestError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       if (error instanceof RangeError) {
         return res.status(400).json({ error: error.message });
       }
       throw error;
     }
-
-    let templateId: string | null = null;
-    if (parsed.data.fixed?.enabled) {
-      const dayOfMonth = new Date(`${parsed.data.date}T12:00:00.000Z`).getUTCDate();
-      const template = await prisma.expenseTemplate.create({
-        data: {
-          description: parsed.data.description,
-          categoryId: parsed.data.categoryId,
-          amountOriginal: installmentPayload.amountOriginal,
-          amountArs,
-          currencyCode,
-          fxRate: fxRateUsed,
-          paidByUserId: parsed.data.paidByUserId,
-          householdId: auth.householdId,
-          dayOfMonth,
-          isActive: true,
-        },
-      });
-      templateId = template.id;
-    }
-
-    const created = await prisma.expense.create({
-      data: {
-        month: parsed.data.month,
-        date: new Date(`${parsed.data.date}T12:00:00.000Z`),
-        description: parsed.data.description,
-        categoryId: parsed.data.categoryId,
-        amountOriginal: installmentPayload.amountOriginal,
-        amountArs,
-        currencyCode,
-        fxRateUsed,
-        householdId: auth.householdId,
-        templateId,
-        paidByUserId: parsed.data.paidByUserId,
-        isInstallment: installmentPayload.isInstallment,
-        installmentSeriesId: installmentPayload.installmentSeriesId,
-        installmentNumber: installmentPayload.installmentNumber,
-        installmentTotal: installmentPayload.installmentTotal,
-        installmentAmount: installmentPayload.installmentAmount,
-        installmentSource: installmentPayload.installmentSource,
-        originalTotalAmount: installmentPayload.originalTotalAmount,
-        createdFromSeries: installmentPayload.createdFromSeries,
-      },
-      include: { paidByUser: true, category: { include: { superCategory: true } } },
-    });
 
     return res.status(201).json(serializeExpense(created));
   });
@@ -3189,7 +3358,9 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
         return res.status(404).json({ error: 'User not found' });
       }
     }
-    if (parsedBody.data.categoryId) {
+    // Keeping the current category is not a new use of it, so an archived one only
+    // blocks the edit when the expense would move into it.
+    if (parsedBody.data.categoryId && parsedBody.data.categoryId !== existing.categoryId) {
       const category = await prisma.category.findFirst({
         where: { id: parsedBody.data.categoryId, householdId: auth.householdId },
       });
@@ -3198,59 +3369,139 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       }
     }
 
-    let payload = parsedBody.data;
-    if (parsedBody.data.currencyCode || parsedBody.data.fxRate !== undefined) {
-      const resolvedCurrencyCode =
-        parsedBody.data.currencyCode ?? normalizeCurrencyCode(existing.currencyCode);
-      const resolvedFxRate = await resolveFxRateForMonth({
-        month: existing.month,
-        currencyCode: resolvedCurrencyCode,
-        householdId: auth.householdId,
-        explicitFxRate: parsedBody.data.fxRate,
+    const isRecurring = existing.templateId !== null;
+    if (parsedBody.data.fixed && parsedBody.data.fixed.enabled !== isRecurring) {
+      return res.status(400).json({
+        error: isRecurring
+          ? 'A recurring expense cannot be turned into a one-time expense. Delete the later months instead.'
+          : 'An existing expense cannot be turned into a recurring one.',
       });
-      if (!resolvedFxRate) {
-        return res.status(400).json({
-          error: `Missing exchange rate for ${resolvedCurrencyCode} in ${existing.month}. Configure a monthly exchange rate or provide an override.`,
-        });
-      }
-      payload = {
-        ...payload,
-        currencyCode: resolvedCurrencyCode,
-        fxRate: Number(resolvedFxRate),
-      };
+    }
+
+    let payload = parsedBody.data;
+    const previousDate = existing.date.toISOString().slice(0, 10);
+    const dateChanged = payload.date !== undefined && payload.date !== previousDate;
+    if (
+      payload.date &&
+      payload.month === undefined &&
+      !existing.isInstallment &&
+      existing.month === previousDate.slice(0, 7)
+    ) {
+      payload = { ...payload, month: payload.date.slice(0, 7) };
     }
 
     let updated;
     try {
-      updated = await propagateInstallmentUpdate(existing, payload);
+      updated = await prisma.$transaction(async (tx) => {
+        const startsSeries = payload.installment?.enabled === true && !existing.isInstallment;
+        if (existing.templateId) {
+          await lockTemplates(tx, [existing.templateId]);
+        } else {
+          await lockRatesForInstallments(tx, auth.householdId);
+          if (!existing.isInstallment) {
+            await tx.$queryRaw`SELECT "id" FROM "Expense" WHERE "id" = ${existing.id} FOR UPDATE`;
+          }
+        }
+        // `existing` was read before the locks, and someone may have changed it since.
+        const current = await tx.expense.findUniqueOrThrow({ where: { id: existing.id } });
+
+        // The rate an expense was recorded with is part of the record. Clients repeat it
+        // along with the other fields, so it is only looked up again when the request
+        // really changes the currency, the month or the rate itself, or turns the expense
+        // into installments, which follow the rate of their month.
+        const targetMonth = payload.month ?? current.month;
+        const targetCurrencyCode =
+          payload.currencyCode ?? normalizeCurrencyCode(current.currencyCode);
+        const currencyChanged = targetCurrencyCode !== current.currencyCode;
+        const requestedFxRate =
+          payload.fxRate !== undefined ? new Decimal(payload.fxRate).toFixed(6) : null;
+        const fxRateChanged =
+          requestedFxRate !== null && requestedFxRate !== current.fxRateUsed.toFixed(6);
+        const isRepriced = currencyChanged || fxRateChanged || targetMonth !== current.month;
+        let fxRate: string | null = null;
+        if (isRepriced || startsSeries) {
+          fxRate = await resolveFxRateForMonth(tx, {
+            month: targetMonth,
+            currencyCode: targetCurrencyCode,
+            householdId: auth.householdId,
+            explicitFxRate:
+              payload.fxRate ?? (isRepriced ? undefined : current.fxRateUsed.toNumber()),
+          });
+          if (!fxRate) {
+            throw new RequestError(
+              `Missing exchange rate for ${targetCurrencyCode} in ${targetMonth}. Configure a monthly exchange rate or provide an override.`,
+            );
+          }
+        }
+
+        const row = await propagateInstallmentUpdate(
+          tx,
+          current,
+          {
+            ...payload,
+            currencyCode: fxRate ? targetCurrencyCode : undefined,
+            fxRate: fxRate ? Number(fxRate) : undefined,
+          },
+          targetCurrencyCode === 'ARS' ? fxRate : fxRate && (requestedFxRate ?? fxRate),
+        );
+        if (!row.templateId) {
+          return row;
+        }
+
+        if (row.month !== current.month) {
+          await recordRecurringMove(tx, {
+            expenseId: row.id,
+            templateId: row.templateId,
+            from: current.month,
+            to: row.month,
+          });
+        }
+        if (payload.applyToFuture) {
+          await applyTemplateValuesToFutureMonths(tx, {
+            templateId: row.templateId,
+            householdId: auth.householdId,
+            fromMonth: row.month,
+            description: row.description,
+            categoryId: row.categoryId,
+            amountOriginal: row.amountOriginal.toFixed(2),
+            amountArs: row.amountArs.toFixed(2),
+            currencyCode: row.currencyCode,
+            fxRateUsed: row.fxRateUsed.toFixed(6),
+            // A configured monthly rate wins over the requested one, and then the
+            // request says nothing about the rate of the other months.
+            fxRateChanged: fxRateChanged && requestedFxRate === row.fxRateUsed.toFixed(6),
+            paidByUserId: row.paidByUserId,
+            // A short month clamps the date, so an untouched date says nothing about
+            // the day the expense really falls on.
+            dayOfMonth: dateChanged ? row.date.getUTCDate() : null,
+          });
+        }
+        return row;
+      });
     } catch (error) {
-      return res.status(400).json({
-        error: error instanceof Error ? error.message : 'Unable to update installment expense.',
-      });
+      if (error instanceof RequestError) {
+        return res.status(error.status).json({ error: error.message });
+      }
+      if (error instanceof RangeError) {
+        return res.status(400).json({ error: error.message });
+      }
+      const code = getPrismaErrorCode(error);
+      if (code === 'P2002') {
+        return res
+          .status(409)
+          .json({ error: 'That month already has an occurrence of this expense.' });
+      }
+      if (code === 'P2025') {
+        return res.status(404).json({ error: 'Expense not found' });
+      }
+      throw error;
     }
 
-    if (parsedBody.data.applyToFuture && updated.templateId) {
-      const fxRateUsed = updated.fxRateUsed.toFixed(6);
-      await applyTemplateValuesToFutureMonths({
-        templateId: updated.templateId,
-        householdId: auth.householdId,
-        fromMonth: updated.month,
-        description: updated.description,
-        categoryId: updated.categoryId,
-        amountOriginal: updated.amountOriginal.toFixed(2),
-        amountArs: updated.amountArs.toFixed(2),
-        currencyCode: updated.currencyCode,
-        fxRateUsed,
-        paidByUserId: updated.paidByUserId,
-        dayOfMonth: updated.date.getUTCDate(),
-      });
-    }
-
-    const withRelations = await prisma.expense.findUniqueOrThrow({
+    const withRelations = await prisma.expense.findUnique({
       where: { id: updated.id },
       include: { paidByUser: true, category: { include: { superCategory: true } } },
     });
-    if (withRelations.householdId !== auth.householdId) {
+    if (!withRelations || withRelations.householdId !== auth.householdId) {
       return res.status(404).json({ error: 'Expense not found' });
     }
     return res.json(serializeExpense(withRelations));
@@ -3274,17 +3525,18 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
       return res.status(404).json({ error: 'Expense not found' });
     }
 
-    if (existing.isInstallment) {
-      await propagateInstallmentDelete(existing, parsedBody.data.applyScope);
-      return res.status(204).send();
+    try {
+      if (existing.isInstallment) {
+        await propagateInstallmentDelete(existing, parsedBody.data.applyScope);
+      } else {
+        await deleteFixedExpense(existing, parsedBody.data.applyScope);
+      }
+    } catch (error) {
+      if (getPrismaErrorCode(error) === 'P2025') {
+        return res.status(404).json({ error: 'Expense not found' });
+      }
+      throw error;
     }
-
-    if (existing.templateId) {
-      await deleteFixedExpense(existing, parsedBody.data.applyScope);
-      return res.status(204).send();
-    }
-
-    await prisma.expense.delete({ where: { id: existing.id } });
     return res.status(204).send();
   });
 
@@ -3370,7 +3622,8 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
     const [users, incomes, expenses, household] = await Promise.all([
       prisma.user.findMany({
         where: { householdId: auth.householdId },
-        orderBy: { createdAt: 'asc' },
+        // Decides ties between members, so it must not vary.
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       }),
       prisma.monthlyIncome.findMany({ where: { month, householdId: auth.householdId } }),
       prisma.expense.findMany({ where: { month, householdId: auth.householdId } }),
@@ -3426,7 +3679,12 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
         fairShareByUser: settlement.fairShareByUser,
         paidByUser: settlement.paidByUser,
         differenceByUser: settlement.differenceByUser,
+        transfers: settlement.transfers,
+        // Clients from before `transfers` read this one.
         transfer: settlement.transfer,
+        userIdsWithoutPercentage: customPercentagesByUser
+          ? findUserIdsWithoutPercentage(users, household.splitShares)
+          : [],
       });
     } catch (error) {
       return res.status(400).json({
@@ -3565,6 +3823,18 @@ export const createApp = (options: CreateAppOptions = {}): Express => {
   const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
     if (res.headersSent) {
       req.log.error({ err: error }, 'Unhandled API error after headers were sent');
+      return;
+    }
+
+    // The body parser and the router reject malformed input with a 4xx of their own.
+    // Only the kind of failure is logged, because the error carries the raw body.
+    const { status, type } = (error ?? {}) as { status?: unknown; type?: unknown };
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      res.status(status);
+      logWarnAndDisableAutoLog(req, res, 'Rejected malformed API request', { reason: type });
+      res.json({
+        error: status === 413 ? 'The request body is too large.' : 'The request is malformed.',
+      });
       return;
     }
 

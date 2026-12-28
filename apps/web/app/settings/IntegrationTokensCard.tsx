@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import {
   createIntegrationToken,
   deleteIntegrationToken,
@@ -10,13 +10,17 @@ import {
 import { localeTags, t } from '../../lib/i18n';
 
 interface IntegrationTokensCardProps {
-  initialTokens: IntegrationToken[];
+  tokens: IntegrationToken[];
+  onTokensChange: Dispatch<SetStateAction<IntegrationToken[]>>;
   locale: AppLocale;
 }
 
-export function IntegrationTokensCard({ initialTokens, locale }: IntegrationTokensCardProps) {
+export function IntegrationTokensCard({
+  tokens,
+  onTokensChange,
+  locale,
+}: IntegrationTokensCardProps) {
   const copy = t(locale).settings.integrationTokens;
-  const [tokens, setTokens] = useState(initialTokens);
   const [name, setName] = useState('MCP');
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -35,7 +39,7 @@ export function IntegrationTokensCard({ initialTokens, locale }: IntegrationToke
     setSuccess(null);
     try {
       const created = await createIntegrationToken(trimmedName);
-      setTokens((current) => [...current, created]);
+      onTokensChange((current) => [...current, created]);
       setCreatedToken(created.token);
       setName('MCP');
     } catch (createError) {
@@ -66,7 +70,7 @@ export function IntegrationTokensCard({ initialTokens, locale }: IntegrationToke
     setSuccess(null);
     try {
       await deleteIntegrationToken(token.id);
-      setTokens((current) => current.filter((entry) => entry.id !== token.id));
+      onTokensChange((current) => current.filter((entry) => entry.id !== token.id));
       setSuccess(copy.revoked);
     } catch (revokeError) {
       setError(revokeError instanceof Error ? revokeError.message : copy.revokeFailed);

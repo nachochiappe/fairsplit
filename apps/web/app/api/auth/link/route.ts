@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { REQUEST_ID_HEADER } from '@fairsplit/logging';
 import { appendRequestId, getOrCreateRequestId, withRequestId } from '../../../../lib/request-id';
 import { webLogger } from '../../../../lib/server-logger';
+import { withClientAddress } from '../../_lib/client-address';
 import { applySessionCookies, readSessionToken, sanitizeJsonBody } from '../../_lib/auth-cookies';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000/api';
@@ -13,11 +14,9 @@ export async function POST(request: Request): Promise<Response> {
   try {
     upstreamResponse = await fetch(`${API_BASE_URL}/auth/link`, {
       method: 'POST',
-      headers: withRequestId(
-        {
-          'Content-Type': contentType,
-        },
-        requestId,
+      headers: withClientAddress(
+        withRequestId({ 'Content-Type': contentType }, requestId),
+        request,
       ),
       body: await request.text(),
       cache: 'no-store',

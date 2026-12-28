@@ -21,7 +21,10 @@ const allowedMutations = [
   ['POST', 'household/skip-setup'],
   ['POST', 'auth/passkeys/registration/options'],
   ['POST', 'auth/passkeys/registration/verify'],
+  ['POST', 'auth/session/refresh'],
+  ['POST', 'incomes'],
   ['PUT', 'incomes'],
+  ['PUT', 'incomes/income-id'],
   ['PUT', 'exchange-rates'],
   ['PUT', 'personal-budget'],
   ['PUT', 'household/split-policy'],
@@ -31,6 +34,7 @@ const allowedMutations = [
   ['PUT', 'super-categories/super-category-id'],
   ['PATCH', 'users/user-id'],
   ['DELETE', 'expenses/expense-id'],
+  ['DELETE', 'incomes/income-id'],
   ['DELETE', 'auth/passkeys/passkey-id'],
 ] as const;
 

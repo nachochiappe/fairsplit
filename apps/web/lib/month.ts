@@ -1,8 +1,25 @@
-export const getCurrentMonth = (): string => {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  return `${now.getFullYear()}-${month}`;
+const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** ARS is the base currency, so months begin and end in Argentina, wherever the server runs. */
+const HOUSEHOLD_TIME_ZONE = 'America/Argentina/Buenos_Aires';
+
+export const getCurrentMonth = (now: Date = new Date()): string => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: HOUSEHOLD_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now);
+  const valueOf = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value;
+  return `${valueOf('year')}-${valueOf('month')}`;
 };
+
+/** The `month` of a page URL, or the current month when it is missing or not a month. */
+export const resolveMonthParam = (
+  value: string | string[] | undefined,
+  now: Date = new Date(),
+): string =>
+  typeof value === 'string' && MONTH_PATTERN.test(value) ? value : getCurrentMonth(now);
 
 export const addMonths = (monthValue: string, offset: number): string => {
   const [yearPart, monthPart] = monthValue.split('-');

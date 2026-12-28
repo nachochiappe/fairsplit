@@ -10,17 +10,29 @@ function secureCookies(): boolean {
   return process.env.NODE_ENV === 'production';
 }
 
+interface LogoutChoice {
+  upstreamPath: '/auth/logout' | '/auth/logout-all';
+  revokeIntegrationTokens: boolean;
+}
+
 /**
- * Reads the logout scope off the submitted form. Defaults to this device: an
- * account-wide sign-out has to be asked for explicitly, never inferred.
+ * Reads the choice off the submitted form. Defaults to this device: an account-wide
+ * sign-out has to be asked for explicitly, never inferred. Disconnecting integrations
+ * cannot be undone, so it takes a request of its own on top of that.
  */
-async function readUpstreamPath(request: Request): Promise<'/auth/logout' | '/auth/logout-all'> {
+async function readChoice(request: Request): Promise<LogoutChoice> {
   try {
     const form = await request.formData();
-    return form.get('scope') === 'all' ? '/auth/logout-all' : '/auth/logout';
+    if (form.get('scope') === 'all') {
+      return {
+        upstreamPath: '/auth/logout-all',
+        revokeIntegrationTokens: form.get('revokeIntegrationTokens') === 'true',
+      };
+    }
   } catch {
-    return '/auth/logout';
+    // Not a form, so nothing was asked for.
   }
+  return { upstreamPath: '/auth/logout', revokeIntegrationTokens: false };
 }
 
 export async function POST(request: Request) {
@@ -32,7 +44,8 @@ export async function POST(request: Request) {
     .map((part) => part.trim())
     .find((part) => part.startsWith(sessionCookiePrefix))
     ?.slice(sessionCookiePrefix.length);
-  const upstreamPath = await readUpstreamPath(request);
+  const { upstreamPath, revokeIntegrationTokens } = await readChoice(request);
+  let failed = false;
 
   if (sessionToken) {
     try {
@@ -41,11 +54,15 @@ export async function POST(request: Request) {
         headers: withRequestId(
           {
             'x-fairsplit-session': sessionToken,
+            ...(revokeIntegrationTokens ? { 'content-type': 'application/json' } : {}),
           },
           requestId,
         ),
+        body: revokeIntegrationTokens ? JSON.stringify({ revokeIntegrationTokens }) : undefined,
         cache: 'no-store',
       });
+      // A session that is already over has nothing left to sign out.
+      failed = !response.ok && response.status !== 401;
       if (response.status >= 500) {
         webLogger.error(
           {
@@ -58,6 +75,7 @@ export async function POST(request: Request) {
         );
       }
     } catch (error) {
+      failed = true;
       webLogger.error(
         {
           err: error,
@@ -68,6 +86,13 @@ export async function POST(request: Request) {
         'Logout route failed to reach API',
       );
     }
+  }
+
+  // Clearing this browser's cookies is enough to sign out of it. The other devices and the
+  // integrations would still be connected, so somebody who asked for that has to know.
+  if (failed && upstreamPath === '/auth/logout-all') {
+    const settings = new URL('/settings?logout=failed#settings-security', request.url);
+    return appendRequestId(NextResponse.redirect(settings, 303), requestId);
   }
 
   // 303, not the default 307: this is the response to a form POST, and a 307

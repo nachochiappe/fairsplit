@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Request, RequestHandler } from 'express';
+import { CLIENT_ADDRESS_HEADER } from '@fairsplit/shared';
+import { verifyClientAddress } from './client-address';
+import { getSessionSecret } from './session';
 
 interface RateLimitEntry {
   count: number;
@@ -73,6 +76,40 @@ export function createRateLimit(options: RateLimitOptions): RequestHandler {
 
 export function requestIpKey(request: Request): string {
   return `ip:${request.ip || request.socket.remoteAddress || 'unknown'}`;
+}
+
+/**
+ * Tells browsers behind the web server apart, for routes that have no session yet.
+ * An address the web server did not sign is ignored rather than trusted, since
+ * anyone can send a header: those requests share the key of whoever connected.
+ */
+export function requestClientKey(request: Request): string {
+  let secret: string;
+  try {
+    secret = getSessionSecret();
+  } catch {
+    // The route itself reports the missing secret.
+    return requestIpKey(request);
+  }
+  const address = verifyClientAddress(request.get(CLIENT_ADDRESS_HEADER), secret);
+  return address ? `client:${clientNetwork(address)}` : requestIpKey(request);
+}
+
+/** A single IPv6 subscriber holds a whole /64, so counting addresses would not limit them. */
+function clientNetwork(address: string): string {
+  if (!address.includes(':') || address.includes('.')) {
+    return address;
+  }
+  const [head, tail] = address
+    .split('::')
+    .map((part) => part.split(':').filter((group) => group.length > 0));
+  const groups = tail
+    ? [...head, ...Array<string>(8 - head.length - tail.length).fill('0'), ...tail]
+    : head;
+  return groups
+    .slice(0, 4)
+    .map((group) => Number.parseInt(group, 16).toString(16))
+    .join(':');
 }
 
 export function hashedRateLimitKey(

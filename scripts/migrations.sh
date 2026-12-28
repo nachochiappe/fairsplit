@@ -6,7 +6,7 @@
 #
 #   ./scripts/migrations.sh new <name>    author a migration from schema.prisma
 #   ./scripts/migrations.sh replay <url>  build a database from the full history
-#   ./scripts/migrations.sh reset-test    rebuild the test database
+#   ./scripts/migrations.sh reset-test    rebuild the test database (name must end in _test)
 #   ./scripts/migrations.sh verify        check schema.prisma matches the history
 #
 # `new` works by diffing schema.prisma against a shadow database built from the
@@ -128,15 +128,34 @@ cmd_replay() {
   replay "$url"
 }
 
+# Resetting drops the database, so a TEST_DATABASE_URL that names the development
+# database, or another machine, has to be refused before psql runs at all. The URL
+# is split the way libpq splits it: matching "localhost" anywhere in the string
+# would also accept a remote host whose name or credentials contain it.
+assert_disposable() {
+  local location="${1#*://}" authority db host
+  authority=${location%%/*}
+  db=${location#"$authority"}
+  db=${db#/}
+  host=${authority#*@}
+  case "$host" in
+    \[*) host=${host%%]*}; host=${host#[} ;;
+    *) host=${host%:*} ;;
+  esac
+  case "$host" in
+    localhost|127.0.0.1|::1) ;;
+    *) die "refusing to reset a database on a non-local host: ${host:-none}" ;;
+  esac
+  printf '%s' "$db" | grep -qE '^[a-z0-9_]*_test$' \
+    || die "refusing to reset '$db': TEST_DATABASE_URL must name a database ending in _test"
+}
+
 cmd_reset_test() {
   require_psql
   local url db
   url=$(test_url)
-  db=$(printf '%s' "$url" | sed -E 's#.*/##')
-  case "$url" in
-    *localhost*|*127.0.0.1*) ;;
-    *) die "refusing to reset a non-local database: $db" ;;
-  esac
+  assert_disposable "$url"
+  db=${url##*/}
   note "recreating $db"
   psql "$(admin_url)" -q -c "DROP DATABASE IF EXISTS $db;" -c "CREATE DATABASE $db;" 2>/dev/null
   replay "$url"

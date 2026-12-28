@@ -10,7 +10,7 @@ import { SESSION_COOKIE, SESSION_EXPIRED_PATH } from '../../lib/session';
 import { verifySessionCookieToken } from '../../lib/session-server';
 import { resolveLocaleForUser, t } from '../../lib/i18n';
 import { LOCALE_COOKIE, parseLocaleCookie } from '../../lib/locale-cookie';
-import { getCurrentMonth } from '../../lib/month';
+import { getCurrentMonth, resolveMonthParam } from '../../lib/month';
 import {
   getExpenseTotals,
   getIncomes,
@@ -25,7 +25,7 @@ import {
 } from '../../lib/api';
 
 interface DashboardPageProps {
-  searchParams?: Promise<{ month?: string }>;
+  searchParams?: Promise<{ month?: string | string[] }>;
 }
 
 interface ExpenseCategorySlice {
@@ -51,7 +51,7 @@ export default function DashboardPage(props: DashboardPageProps) {
 async function DashboardPageContent({ searchParams }: DashboardPageProps) {
   const resolvedSearchParams = await searchParams;
   const currentMonth = getCurrentMonth();
-  const month = resolvedSearchParams?.month ?? currentMonth;
+  const month = resolveMonthParam(resolvedSearchParams?.month);
   let pageData: Awaited<ReturnType<typeof getDashboardPageData>>;
 
   try {
@@ -198,6 +198,7 @@ function buildNoIncomeSettlement(
     differenceByUser: Object.fromEntries(
       users.map((user) => [user.id, toMoney(paidByUser[user.id] ?? 0)]),
     ),
+    transfers: [],
     transfer: null,
   };
 }

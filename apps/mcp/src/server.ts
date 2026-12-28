@@ -86,12 +86,16 @@ export function createFairsplitMcpServer(client: FairsplitApiClient): McpServer 
     'list_month',
     {
       title: 'List a Fairsplit month',
-      description: 'Return all expenses and income entries recorded for one YYYY-MM month.',
+      description:
+        'Return all expenses and income entries of one YYYY-MM month, including the recurring and installment expenses due in it.',
       inputSchema: z.object({ month: month.describe('Month in YYYY-MM format.') }),
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
     async ({ month: selectedMonth }) =>
       run(async () => {
+        // Recurring expenses only exist in a month once it has been generated, which
+        // the app does when the month is opened.
+        const { warnings } = await client.materializeMonth(selectedMonth);
         const [expenseResult, incomes] = await Promise.all([
           client.listExpenses(selectedMonth),
           client.listIncomes(selectedMonth),
@@ -100,7 +104,7 @@ export function createFairsplitMcpServer(client: FairsplitApiClient): McpServer 
           month: selectedMonth,
           expenses: expenseResult.expenses,
           incomes,
-          warnings: expenseResult.warnings,
+          warnings: [...new Set([...warnings, ...expenseResult.warnings])],
         };
       }),
   );
@@ -294,7 +298,7 @@ export function createFairsplitMcpServer(client: FairsplitApiClient): McpServer 
     {
       title: 'Update expense',
       description:
-        'Update one expense by id. For recurring expenses, applyToFuture updates later months too.',
+        'Update one expense by id. For recurring expenses, applyToFuture updates later months too. For installments, later installments change as well unless applyScope is "single".',
       inputSchema: z
         .object({
           id: entityReference.describe('Expense id from list_month.'),
@@ -308,7 +312,9 @@ export function createFairsplitMcpServer(client: FairsplitApiClient): McpServer 
           paidBy: entityReference.optional().describe('Exact household member name or id.'),
           applyScope: applyScope
             .optional()
-            .describe('For installments: update one, future, or all occurrences.'),
+            .describe(
+              'For installments: "single" changes only this one, "future" this and later ones, "all" the whole series. When omitted, "future" is used.',
+            ),
           applyToFuture: z
             .boolean()
             .optional()
@@ -350,19 +356,21 @@ export function createFairsplitMcpServer(client: FairsplitApiClient): McpServer 
     {
       title: 'Delete expense',
       description:
-        'Delete one expense. Recurring and installment expenses may require an explicit scope.',
+        'Delete one expense. For recurring and installment expenses, only the given occurrence is deleted unless applyScope says otherwise.',
       inputSchema: z.object({
         id: entityReference.describe('Expense id from list_month.'),
         applyScope: applyScope
-          .optional()
-          .describe('Delete one, future, or all recurring/installment occurrences.'),
+          .default('single')
+          .describe(
+            'For recurring and installment expenses: "single" deletes only this one, "future" this and later ones, "all" every occurrence.',
+          ),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ id, applyScope: scope }) =>
       run(async () => {
         await client.deleteExpense(id, scope);
-        return { deleted: true, id, ...(scope ? { applyScope: scope } : {}) };
+        return { deleted: true, id, applyScope: scope };
       }),
   );
 

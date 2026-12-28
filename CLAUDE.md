@@ -83,6 +83,11 @@ raises a not-null violation — except `SuperCategory`, whose column *is* nullab
 where it would instead null the owner and silently promote a private super
 category to a global one.
 
+Whether setup is needed is also written into the session token, and only the
+device that completes it gets a new one. `POST /api/auth/session/refresh` lets
+another signed-in device catch up; `/onboarding/household` calls it on load and
+after a 409.
+
 `requireUserContext` tolerates a user without a household;
 `requireAuthContext` 403s. Data endpoints use the latter.
 
@@ -100,7 +105,9 @@ Session tokens carry a `sid` (claims version 2). Logout revokes only the calling
 session by inserting a `RevokedSession` row; other devices stay signed in.
 `User.sessionRevokedAt` is the account-wide escape hatch behind "log out
 everywhere" (`POST /api/auth/logout-all`), invalidating every token issued at or
-before it. The web middleware validates only the cookie's signature and expiry,
+before it. Integration (MCP) tokens are not sessions and survive it, unless the
+request sends `revokeIntegrationTokens: true`, which the confirmation dialog in
+`/settings` offers unchecked. The web middleware validates only the cookie's signature and expiry,
 so a revoked session still reaches a page: SSR reads that get a 401 redirect to
 `/session-expired`, which clears the cookies and returns to `/login`. Client
 fetches do the same via `ApiError` in `lib/api.ts`.
@@ -161,7 +168,8 @@ Local development must use the Docker Postgres: `DATABASE_URL` names the local
 `fairsplit` application database and `TEST_DATABASE_URL` names the separate
 local `fairsplit_test` database. Non-production application processes refuse
 remote database hosts at startup. `pnpm db:reset-test` rebuilds the test database
-from the migration history and refuses any non-local URL. Production receives
+from the migration history and refuses any non-local URL and any database whose
+name does not end in `_test`. Production receives
 its managed database URL only with `NODE_ENV=production`; migrations still reach
 it exclusively through the Supabase GitHub integration.
 
@@ -172,6 +180,12 @@ column NOT NULL.
 ### Settlement Algorithm (`packages/shared/src/settlement.ts`)
 Calculates each user's fair share of expenses based on their proportion of total household income for a given month. Expenses are normalized to ARS using `MonthlyExchangeRate` before calculation.
 
+Households can have any number of members. `transfers` settles all of them; `transfer`
+is only its first entry, kept for older clients. With three or more members the fair
+shares are rounded together so that they add up to the total. In a custom split, a member
+who joined after the percentages were saved has no `HouseholdSplitShare` row and counts as
+0%; the API reports them so that the web can say so. A saved 0% has a row.
+
 ### Shared Package (`packages/shared`)
 Contains Zod schemas used by both frontend (form validation) and backend (request validation). Import as `@fairsplit/shared`.
 
@@ -180,6 +194,9 @@ Contains Zod schemas used by both frontend (form validation) and backend (reques
 - **Money precision**: Uses `Decimal.js` throughout — never plain JS floats for monetary values.
 - **TypeScript path aliases**: `@fairsplit/db`, `@fairsplit/shared`, `@fairsplit/logging` resolve via `tsconfig.base.json`.
 - **Expense types**: One-time, recurring (via `ExpenseTemplate` with optional skip months), and installment-based expenses are all distinct flows.
+- **Moved recurring occurrences**: an occurrence belongs to the month it was charged for. While it is in another month, `RecurringExpenseMove` remembers that month and a `RecurringExpenseSkipMonth` keeps it empty. Anything that writes occurrences or their template calls `lockTemplates` first.
+- **Installments**: every row of a series is written when it is created, and `installmentSource = 'scheduled'` marks a complete one. A missing month therefore means it was deleted, so never regenerate it. Series from before that marker are completed once, on their first materialize, edit or delete.
+- **Installment rates**: an installment uses the configured rate of its own month. Until that month has one it carries an estimate: the rate the series started with, or the one entered in a later edit. Saving a month's rate, always through `lib/month-rates.ts`, rewrites that month's installments in the same transaction; one-time and recurring rows keep the rate they were recorded with. Rows that predate this keep their old rate until their month's rate is saved again or their currency or rate is edited, because their months may be settled. Anything that writes installments calls `lockRatesForInstallments` before taking any other lock.
 - **Currency**: Multi-currency support with per-month FX rates; ARS is the base currency for settlement calculations.
 
 ## Design Context

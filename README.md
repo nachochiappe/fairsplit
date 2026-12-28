@@ -40,7 +40,7 @@ Instead of dividing each expense evenly, Fairsplit:
 2. calculates each person's income share
 3. applies that share to the month's total shared expenses
 4. compares fair contribution vs. what each person actually paid
-5. recommends the transfer needed to settle the month
+5. recommends the transfers needed to settle the month
 
 ## What You Can Do
 
@@ -49,7 +49,7 @@ Instead of dividing each expense evenly, Fairsplit:
 - Handle recurring and installment-based expenses
 - Review totals, contribution shares, and transfer recommendations
 - Organize spending with categories and category groups
-- Invite another person into the same household
+- Invite other people into the same household
 
 ## Getting Started
 
@@ -97,7 +97,7 @@ The dashboard shows:
 - total shared expenses
 - each person's fair contribution
 - how much each person actually paid
-- the final recommended transfer, if one is needed
+- the recommended transfers, if any are needed
 
 ## What You Can Manage
 
@@ -121,7 +121,7 @@ Fairsplit is designed around a few product principles:
 
 No. It uses each person's share of household income to determine their fair share of the month's total shared expenses.
 
-### Do both people need to log every expense?
+### Does everyone need to log every expense?
 
 No. What matters is that the household's shared expenses and the payer for each one are recorded accurately.
 
@@ -172,7 +172,9 @@ rejected.
 
 Use the loopback database URLs from `.env.example` for both API and Prisma
 configuration. Non-production API processes refuse remote database hosts, and
-the development and test URLs must name separate databases.
+the development and test URLs must name separate databases. `pnpm db:reset-test`
+drops and rebuilds the database in `TEST_DATABASE_URL`, so it refuses to run
+unless that name ends in `_test`.
 
 4. Prepare the database.
 
@@ -206,6 +208,18 @@ Default local URLs:
 ### Agent integrations
 
 Fairsplit includes an MCP server for Codex, Claude, Claude Code, ChatGPT-compatible remote MCP clients, and other MCP hosts. Create a revocable token in **Settings → Security → Agent integrations**, then follow the [MCP setup guide](./apps/mcp/README.md).
+
+The web app proxies `/mcp` to the MCP server. Set `FAIRSPLIT_MCP_URL` to its full
+endpoint to choose which one. Without it, `pnpm dev` uses
+`http://127.0.0.1:4101/mcp` and production builds use the deployed server.
+
+### Hosting the Web App
+
+The API limits sign-in attempts per client, and learns the client's address from
+the web server, which takes it from the `x-vercel-forwarded-for` header that Vercel
+sets. On another host the limits still apply, but all visitors share them. Such a
+host must also drop that header from incoming requests, or a client could use it to
+avoid the limits.
 
 ### Quality Checks
 

@@ -10,12 +10,13 @@ import {
   withServerApiLogging,
   withSessionRecovery,
 } from '../../lib/server-api';
+import { resolveMonthParam } from '../../lib/month';
 import { SESSION_COOKIE } from '../../lib/session';
 import { verifySessionCookieToken } from '../../lib/session-server';
 import { resolveLocaleForUser } from '../../lib/i18n';
 
 interface IncomesPageProps {
-  searchParams?: Promise<{ month?: string }>;
+  searchParams?: Promise<{ month?: string | string[] }>;
 }
 
 const SERVER_READ_INIT = { cache: 'no-store' } as const;
@@ -32,7 +33,7 @@ export default function IncomesPage(props: IncomesPageProps) {
 
 async function IncomesPageContent({ searchParams }: IncomesPageProps) {
   const resolvedSearchParams = await searchParams;
-  const month = resolvedSearchParams?.month ?? new Date().toISOString().slice(0, 7);
+  const month = resolveMonthParam(resolvedSearchParams?.month);
   const { exchangeRates, incomes, locale, users } = await getIncomesPageData(month);
 
   return (

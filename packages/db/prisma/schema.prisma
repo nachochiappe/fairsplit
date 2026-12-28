@@ -191,30 +191,31 @@ model SuperCategory {
 }
 
 model Expense {
-  id                  String           @id @default(cuid())
-  month               String           @db.VarChar(7)
+  id                  String                @id @default(cuid())
+  month               String                @db.VarChar(7)
   date                DateTime
   description         String
   categoryId          String
-  category            Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
-  amountOriginal      Decimal          @db.Decimal(14, 2)
-  amountArs           Decimal          @db.Decimal(14, 2)
-  currencyCode        String           @default("ARS") @db.VarChar(3)
-  fxRateUsed          Decimal          @default(1) @db.Decimal(14, 6)
-  isInstallment       Boolean          @default(false)
+  category            Category              @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  amountOriginal      Decimal               @db.Decimal(14, 2)
+  amountArs           Decimal               @db.Decimal(14, 2)
+  currencyCode        String                @default("ARS") @db.VarChar(3)
+  fxRateUsed          Decimal               @default(1) @db.Decimal(14, 6)
+  isInstallment       Boolean               @default(false)
   installmentSeriesId String?
   installmentNumber   Int?
   installmentTotal    Int?
-  installmentAmount   Decimal?         @db.Decimal(14, 2)
+  installmentAmount   Decimal?              @db.Decimal(14, 2)
   installmentSource   String?
-  originalTotalAmount Decimal?         @db.Decimal(14, 2)
-  createdFromSeries   Boolean          @default(false)
+  originalTotalAmount Decimal?              @db.Decimal(14, 2)
+  createdFromSeries   Boolean               @default(false)
   householdId         String
-  household           Household        @relation(fields: [householdId], references: [id], onDelete: SetNull)
+  household           Household             @relation(fields: [householdId], references: [id], onDelete: SetNull)
   templateId          String?
-  template            ExpenseTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  template            ExpenseTemplate?      @relation(fields: [templateId], references: [id], onDelete: SetNull)
   paidByUserId        String
-  paidByUser          User             @relation("ExpensePaidByUser", fields: [paidByUserId], references: [id], onDelete: Restrict)
+  paidByUser          User                  @relation("ExpensePaidByUser", fields: [paidByUserId], references: [id], onDelete: Restrict)
+  recurringMove       RecurringExpenseMove?
 
   @@unique([month, templateId])
   @@unique([installmentSeriesId, month])
@@ -267,6 +268,13 @@ model RecurringExpenseSkipMonth {
 
   @@unique([templateId, month])
   @@index([month])
+}
+
+/// Written only while an occurrence is away from the month it was charged for.
+model RecurringExpenseMove {
+  expenseId     String  @id
+  expense       Expense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  originalMonth String  @db.VarChar(7)
 }
 
 model MonthlyExchangeRate {

@@ -79,7 +79,7 @@ const en = {
   },
   dashboard: {
     title: 'Settlement dashboard',
-    subtitle: 'See fair monthly contributions and transfer recommendation',
+    subtitle: 'See fair monthly contributions and recommended transfers',
     openIncomes: 'Open incomes',
     totalIncome: 'Total income',
     totalExpenses: 'Total expenses',
@@ -89,9 +89,11 @@ const en = {
     showChart: 'Show chart',
     hideChart: 'Hide chart',
     overpaid: 'Overpaid',
+    even: 'Even',
     needsToSend: 'Needs to send',
     difference: 'Difference',
     coveredMore: 'Covered more than fair share this month.',
+    coveredExactly: 'Covered exactly the fair share this month.',
     needsToSendThisMonth: 'Needs to send this month.',
     income: 'Income',
     paid: 'Paid',
@@ -100,13 +102,19 @@ const en = {
     incomeSplitActive: 'Fair shares are based on this month’s recorded incomes.',
     customSplitActive: 'Fair shares use the household’s custom percentages.',
     changeSplit: 'Change split method',
-    caption: 'Monthly settlement by partner',
-    partner: 'Partner',
+    missingPercentage: (names: string, count: number) =>
+      count === 1
+        ? `${names} has no percentage in the custom split yet and counts as 0%.`
+        : `${names} have no percentage in the custom split yet and count as 0%.`,
+    setPercentages: 'Set the percentages',
+    caption: 'Monthly settlement by person',
+    person: 'Person',
     fairContribution: 'Fair contribution',
     settlement: 'Settlement',
     transferSentence: (fromName: string, amount: string, toName: string) =>
       `${fromName} sends ${amount} to ${toName}`,
-    transferBalances: 'One transfer balances this month.',
+    transfersBalance: (count: number) =>
+      count === 1 ? 'One transfer balances this month.' : `${count} transfers balance this month.`,
     noTransferNeeded: 'No transfer needed',
     alreadyBalanced: 'This month is already balanced.',
     noExpenses: 'No expenses available for this month.',
@@ -159,7 +167,7 @@ const en = {
       setUpPlan: 'Set up private plan',
       planTitle: 'Private monthly plan',
       planHelp:
-        'Only these totals are stored. Your partner cannot see them, and Fairsplit does not record your personal purchases.',
+        'Only these totals are stored. Nobody else in your household can see them, and Fairsplit does not record your personal purchases.',
       fixedCommitmentsHelp: 'Rent, subscriptions, debt, or other personal obligations.',
       savingsTargetHelp: 'The amount you want protected for saving each month.',
       safetyBufferHelp: 'Extra room for surprises before personal spending.',
@@ -176,9 +184,9 @@ const en = {
   },
   incomes: {
     title: 'Monthly incomes',
-    subtitle: 'Set each partner’s income and see how it shapes the fair split.',
-    incomeByPartner: 'Income by partner',
-    incomeByPartnerHelp: 'Add and adjust incomes without leaving each partner’s context.',
+    subtitle: 'Set each person’s income and see how it shapes the fair split.',
+    incomeByPerson: 'Income by person',
+    incomeByPersonHelp: 'Add and adjust incomes without leaving each person’s context.',
     loadingPrevious: 'Loading previous month...',
     usePrevious: (month: string) => `Use ${month}’s incomes`,
     totalCombinedIncome: 'Combined income',
@@ -323,6 +331,8 @@ const en = {
       installmentPreview: (count: number, first: string, last: string, total: string) =>
         `${count} installments: first ${first} and last ${last} (total ${total})`,
       estimatedArs: (amount: string) => `Estimated ARS amount: ${amount}`,
+      installmentRates:
+        'Each installment uses the exchange rate of its own month. Months without one use this rate as an estimate.',
       update: 'Update',
       add: 'Add',
       saveChanges: 'Save changes',
@@ -418,6 +428,7 @@ const en = {
     },
     expenseNotFound: 'Expense not found',
     settlementLoadFailed: 'Failed to load settlement',
+    sortIncomplete: 'Not every expense could be loaded, so the order may be incomplete.',
     updatedNoRefresh: 'Expense updated, but the page could not refresh automatically.',
     deletedNoRefresh: 'Expense deleted, but the page could not refresh automatically.',
     fxNoRefresh: 'Exchange rate saved, but the page could not refresh automatically.',
@@ -430,7 +441,7 @@ const en = {
     profileAlreadyUpdated: 'Your profile is already up to date.',
     profileUpdated: 'Profile updated.',
     profileUpdateFailed: 'Failed to update profile',
-    inviteGenerated: 'Invite code generated. Share it with your partner.',
+    inviteGenerated: 'Invite code generated. Share it with the person you want to add.',
     inviteCreateFailed: 'Failed to create invite code',
     inviteCopied: 'Invite code copied to clipboard.',
     inviteCopyFailed: 'Unable to copy invite code. Please copy it manually.',
@@ -458,7 +469,7 @@ const en = {
     expires: 'Expires',
     displayName: 'Display name',
     yourName: 'Your name',
-    displayNameHelp: 'This is how your partner will see you in shared expenses.',
+    displayNameHelp: 'This is how the rest of your household will see you in shared expenses.',
     emailUnavailable: 'No email available in this session',
     language: 'Language',
     monthlyFlexibilityTitle: 'Monthly flexibility',
@@ -473,6 +484,13 @@ const en = {
     sessionHelp: 'Signing out only affects this device. Your other devices stay signed in.',
     logout: 'Log out',
     logoutEverywhere: 'Log out everywhere',
+    logoutEverywhereTitle: 'Log out everywhere?',
+    logoutEverywhereDescription: 'You will be signed out on all your devices, including this one.',
+    logoutIntegrations: 'Also disconnect AI assistants and other integrations',
+    logoutIntegrationsHelp:
+      'They stay connected unless you select this. It cannot be undone: to connect them again you have to create new tokens.',
+    logoutEverywhereFailed:
+      'We could not confirm that your devices were signed out. Please try again.',
     passkeys: {
       title: 'Passkeys',
       description:
@@ -533,7 +551,12 @@ const en = {
       allMonthsDescription:
         'Changing this method or its percentages recalculates past, current, and future settlements. Your expense and income records are not changed.',
       customHeading: 'Set the percentages',
-      customHelp: 'Adjust the slider or enter exact values. Together they must equal 100%.',
+      customHelpPair: 'Adjust the slider or enter exact values. Together they must equal 100%.',
+      customHelp: 'Enter a percentage for each person. Together they must equal 100%.',
+      missingPercentage: (names: string, count: number) =>
+        count === 1
+          ? `${names} joined after these percentages were saved and counts as 0%. Set a percentage, or save 0% to confirm it.`
+          : `${names} joined after these percentages were saved and count as 0%. Set their percentages, or save 0% to confirm it.`,
       sliderLabel: (firstName: string, secondName: string) =>
         `Adjust the split between ${firstName} and ${secondName}`,
       totalLabel: 'Total',
@@ -687,7 +710,7 @@ const es: Translation = {
   },
   dashboard: {
     title: 'Resumen mensual',
-    subtitle: 'Mirá aportes justos y la transferencia recomendada',
+    subtitle: 'Mirá aportes justos y transferencias recomendadas',
     openIncomes: 'Abrir ingresos',
     totalIncome: 'Ingresos totales',
     totalExpenses: 'Gastos totales',
@@ -697,9 +720,11 @@ const es: Translation = {
     showChart: 'Ver gráfico',
     hideChart: 'Ocultar gráfico',
     overpaid: 'Pagó de más',
+    even: 'Al día',
     needsToSend: 'Debe enviar',
     difference: 'Diferencia',
     coveredMore: 'Cubrió más que su parte justa este mes.',
+    coveredExactly: 'Cubrió exactamente su parte justa este mes.',
     needsToSendThisMonth: 'Necesita enviar este mes.',
     income: 'Ingreso',
     paid: 'Pago',
@@ -708,13 +733,21 @@ const es: Translation = {
     incomeSplitActive: 'Las partes justas se basan en los ingresos registrados este mes.',
     customSplitActive: 'Las partes justas usan los porcentajes personalizados del hogar.',
     changeSplit: 'Cambiar método',
+    missingPercentage: (names: string, count: number) =>
+      count === 1
+        ? `${names} todavía no tiene un porcentaje en el reparto personalizado y cuenta como 0%.`
+        : `${names} todavía no tienen un porcentaje en el reparto personalizado y cuentan como 0%.`,
+    setPercentages: 'Definir los porcentajes',
     caption: 'Liquidación mensual por persona',
-    partner: 'Persona',
+    person: 'Persona',
     fairContribution: 'Aporte justo',
     settlement: 'Liquidación',
     transferSentence: (fromName: string, amount: string, toName: string) =>
       `${fromName} le envía ${amount} a ${toName}`,
-    transferBalances: 'Una transferencia equilibra este mes.',
+    transfersBalance: (count: number) =>
+      count === 1
+        ? 'Una transferencia equilibra este mes.'
+        : `${count} transferencias equilibran este mes.`,
     noTransferNeeded: 'No hace falta transferir',
     alreadyBalanced: 'Este mes ya está equilibrado.',
     noExpenses: 'No hay gastos disponibles para este mes.',
@@ -768,7 +801,7 @@ const es: Translation = {
       setUpPlan: 'Configurar plan privado',
       planTitle: 'Plan mensual privado',
       planHelp:
-        'Solo se guardan estos totales. Tu pareja no puede verlos y Fairsplit no registra tus compras personales.',
+        'Solo se guardan estos totales. Nadie más de tu hogar puede verlos y Fairsplit no registra tus compras personales.',
       fixedCommitmentsHelp: 'Alquiler, suscripciones, deuda u otras obligaciones personales.',
       savingsTargetHelp: 'El monto que querés proteger para ahorrar cada mes.',
       safetyBufferHelp: 'Un margen extra para imprevistos antes de gastar.',
@@ -786,8 +819,8 @@ const es: Translation = {
   incomes: {
     title: 'Ingresos mensuales',
     subtitle: 'Definí los ingresos de cada persona y mirá cómo determinan el reparto justo.',
-    incomeByPartner: 'Ingresos por persona',
-    incomeByPartnerHelp: 'Agregá y ajustá ingresos sin perder el contexto de cada persona.',
+    incomeByPerson: 'Ingresos por persona',
+    incomeByPersonHelp: 'Agregá y ajustá ingresos sin perder el contexto de cada persona.',
     loadingPrevious: 'Cargando mes anterior...',
     usePrevious: (month: string) => `Usar ingresos de ${month}`,
     totalCombinedIncome: 'Ingreso combinado',
@@ -934,6 +967,8 @@ const es: Translation = {
       installmentPreview: (count: number, first: string, last: string, total: string) =>
         `${count} cuotas: la primera de ${first} y la última de ${last} (total ${total})`,
       estimatedArs: (amount: string) => `Monto estimado en ARS: ${amount}`,
+      installmentRates:
+        'Cada cuota usa el tipo de cambio de su propio mes. Los meses que no tienen uno usan este como estimación.',
       update: 'Actualizar',
       add: 'Agregar',
       saveChanges: 'Guardar cambios',
@@ -1029,6 +1064,8 @@ const es: Translation = {
     },
     expenseNotFound: 'No se encontró el gasto',
     settlementLoadFailed: 'No se pudo cargar la liquidación',
+    sortIncomplete:
+      'No se pudieron cargar todos los gastos, así que el orden puede estar incompleto.',
     updatedNoRefresh: 'El gasto se actualizó, pero la página no pudo actualizarse automáticamente.',
     deletedNoRefresh: 'El gasto se eliminó, pero la página no pudo actualizarse automáticamente.',
     fxNoRefresh:
@@ -1042,7 +1079,7 @@ const es: Translation = {
     profileAlreadyUpdated: 'El perfil ya está actualizado.',
     profileUpdated: 'Perfil actualizado.',
     profileUpdateFailed: 'No se pudo actualizar el perfil',
-    inviteGenerated: 'Código de invitación generado. Compartilo con tu pareja.',
+    inviteGenerated: 'Código de invitación generado. Compartilo con la persona que querés sumar.',
     inviteCreateFailed: 'No se pudo crear el código de invitación',
     inviteCopied: 'Código copiado al portapapeles.',
     inviteCopyFailed: 'No se pudo copiar el código. Copialo manualmente.',
@@ -1070,7 +1107,7 @@ const es: Translation = {
     expires: 'Vence',
     displayName: 'Nombre visible',
     yourName: 'Tu nombre',
-    displayNameHelp: 'Así te verá tu pareja en los gastos compartidos.',
+    displayNameHelp: 'Así te va a ver el resto de tu hogar en los gastos compartidos.',
     emailUnavailable: 'No hay email disponible en esta sesión',
     language: 'Idioma',
     monthlyFlexibilityTitle: 'Flexibilidad mensual',
@@ -1085,6 +1122,14 @@ const es: Translation = {
     sessionHelp: 'Cerrar sesión afecta solo a este dispositivo. Los demás siguen conectados.',
     logout: 'Cerrar sesión',
     logoutEverywhere: 'Cerrar sesión en todos los dispositivos',
+    logoutEverywhereTitle: '¿Cerrar sesión en todos los dispositivos?',
+    logoutEverywhereDescription:
+      'Se va a cerrar tu sesión en todos tus dispositivos, incluido este.',
+    logoutIntegrations: 'Desconectar también los asistentes de IA y otras integraciones',
+    logoutIntegrationsHelp:
+      'Siguen conectados si no marcás esta opción. No se puede deshacer: para volver a conectarlos vas a tener que crear tokens nuevos.',
+    logoutEverywhereFailed:
+      'No pudimos confirmar que se cerró la sesión en tus dispositivos. Intentá de nuevo.',
     passkeys: {
       title: 'Passkeys',
       description:
@@ -1145,8 +1190,13 @@ const es: Translation = {
       allMonthsDescription:
         'Cambiar este método o sus porcentajes recalcula las liquidaciones pasadas, actuales y futuras. Tus gastos e ingresos no se modifican.',
       customHeading: 'Definí los porcentajes',
-      customHelp:
+      customHelpPair:
         'Ajustá el control deslizante o ingresá valores exactos. En conjunto deben sumar 100%.',
+      customHelp: 'Ingresá un porcentaje para cada persona. En conjunto deben sumar 100%.',
+      missingPercentage: (names: string, count: number) =>
+        count === 1
+          ? `${names} se sumó después de guardar estos porcentajes y cuenta como 0%. Definí un porcentaje o guardá 0% para confirmarlo.`
+          : `${names} se sumaron después de guardar estos porcentajes y cuentan como 0%. Definí sus porcentajes o guardá 0% para confirmarlo.`,
       sliderLabel: (firstName: string, secondName: string) =>
         `Ajustar el reparto entre ${firstName} y ${secondName}`,
       totalLabel: 'Total',
